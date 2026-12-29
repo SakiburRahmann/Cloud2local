@@ -3,7 +3,7 @@ const invoke = tauri?.core?.invoke;
 const listen = tauri?.event?.listen;
 const openDialog = tauri?.dialog?.open;
 
-const DEFAULT_RELAY = 'https://deskline.issbtrainingschool.app';
+const DEFAULT_RELAY = 'https://deskline-relay.deskline-sakib.workers.dev';
 
 const statusLabel = document.getElementById('status-label');
 const workspaceInput = document.getElementById('workspace-root');

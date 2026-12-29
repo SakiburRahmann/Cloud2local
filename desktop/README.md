@@ -7,7 +7,7 @@ Standalone native desktop app that gives cloud coding agents (Z.ai / GLM, Manus,
 1. Launch **Deskline Host**.
 2. Pick the folder the AI can use (and choose a safety mode: **Auto-approve reads**, **Ask every action**, or **Full access**).
 3. Click **Start & Go Online (1 Click)**.
-   - Automatically creates a live session on your permanent Cloudflare Workers HTTPS relay (`https://deskline.issbtrainingschool.app`) — zero tunnels, zero `ssh`, zero `cloudflared`, no 60-minute limit.
+   - Automatically creates a live session on your permanent Cloudflare Workers HTTPS relay (`https://deskline-relay.deskline-sakib.workers.dev`) — zero tunnels, zero `ssh`, zero `cloudflared`, no 60-minute limit.
    - Use **Local Only** if you only need tools running directly on your own laptop (`http://127.0.0.1:47831`).
 4. Click **Copy** and paste the generated prompt / MCP config into your AI. Click **Stop** anytime to shut everything down immediately.
 

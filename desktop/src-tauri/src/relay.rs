@@ -11,7 +11,7 @@ use std::time::Duration;
 use sysinfo::System;
 use tauri::{AppHandle, Emitter};
 
-pub const DEFAULT_RELAY_URL: &str = "https://deskline.issbtrainingschool.app";
+pub const DEFAULT_RELAY_URL: &str = "https://deskline-relay.deskline-sakib.workers.dev";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ConnectionConfig {
