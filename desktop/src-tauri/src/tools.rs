@@ -226,6 +226,9 @@ async fn post_chunk(
     stream: &str,
     data: &str,
 ) {
+    if relay_url.is_empty() {
+        return;
+    }
     let url = format!("{relay_url}/api/relay/{session_id}/chunk");
     let _ = client
         .post(url)

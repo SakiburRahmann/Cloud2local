@@ -1,9 +1,85 @@
 mod pty;
 mod relay;
+mod server;
 mod tools;
+mod tunnel;
 
 use relay::{ConnectionConfig, RelayController};
-use tauri::{AppHandle, State};
+use server::{StandaloneConfig, StandaloneServer, StandaloneStatus};
+use tauri::{AppHandle, Manager, State, WindowEvent};
+use tunnel::{TunnelManager, TunnelStatus};
+
+// ===== Standalone built-in server commands =====
+
+#[tauri::command]
+async fn start_standalone(
+    app: AppHandle,
+    server: State<'_, StandaloneServer>,
+    config: StandaloneConfig,
+) -> Result<StandaloneStatus, String> {
+    server.start(app, config).await
+}
+
+#[tauri::command]
+fn stop_standalone(
+    server: State<'_, StandaloneServer>,
+    tunnel: State<'_, TunnelManager>,
+) {
+    tunnel.stop();
+    server.stop();
+}
+
+#[tauri::command]
+fn standalone_status(server: State<'_, StandaloneServer>) -> StandaloneStatus {
+    server.status()
+}
+
+#[tauri::command]
+fn update_standalone_config(
+    server: State<'_, StandaloneServer>,
+    config: StandaloneConfig,
+) {
+    server.update_config(config);
+}
+
+#[tauri::command]
+fn rotate_agent_token(server: State<'_, StandaloneServer>) -> String {
+    server.rotate_token()
+}
+
+#[tauri::command]
+fn resolve_approval(
+    server: State<'_, StandaloneServer>,
+    call_id: String,
+    approve: bool,
+) -> bool {
+    server.resolve_approval(&call_id, approve)
+}
+
+#[tauri::command]
+async fn start_tunnel(
+    app: AppHandle,
+    server: State<'_, StandaloneServer>,
+    tunnel: State<'_, TunnelManager>,
+) -> Result<(), String> {
+    let status = server.status();
+    if !status.running {
+        return Err("Start Deskline first before opening a public link.".into());
+    }
+    tunnel.start(app, status.port).await
+}
+
+#[tauri::command]
+fn stop_tunnel(tunnel: State<'_, TunnelManager>) {
+    tunnel.stop();
+}
+
+#[tauri::command]
+fn tunnel_status(tunnel: State<'_, TunnelManager>) -> TunnelStatus {
+    tunnel.status()
+}
+
+// ===== Optional external relay mode commands =====
 
 #[tauri::command]
 fn start_host(
@@ -46,8 +122,27 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_deep_link::init())
+        .manage(StandaloneServer::default())
+        .manage(TunnelManager::default())
         .manage(RelayController::default())
+        .on_window_event(|window, event| {
+            if let WindowEvent::Destroyed = event {
+                let app = window.app_handle();
+                app.state::<TunnelManager>().stop();
+                app.state::<StandaloneServer>().stop();
+                app.state::<RelayController>().stop();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            start_standalone,
+            stop_standalone,
+            standalone_status,
+            update_standalone_config,
+            rotate_agent_token,
+            resolve_approval,
+            start_tunnel,
+            stop_tunnel,
+            tunnel_status,
             start_host,
             stop_host,
             host_status,

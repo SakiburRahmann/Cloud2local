@@ -1,52 +1,50 @@
-# Deskline Desktop Host (Tauri v2 + Rust)
+# Deskline Desktop Host (Standalone Tauri v2 + Rust)
 
-Native desktop host giving cloud coding agents (Z.ai / GLM, Manus, Devin, Remote MCP clients, or any HTTP/curl agent) full local machine capability through your Deskline relay.
+Standalone native desktop app that gives cloud coding agents (Z.ai / GLM, Manus, Devin, Claude MCP, or any HTTP/curl agent) direct access to a folder on your computer — **no separate website or relay hosting required**.
 
-## Capabilities Included
+## How It Works (3 Clicks)
 
-- **Streaming Shell (`shell_exec`)** — runs commands on macOS, Windows, or Linux and streams `stdout` / `stderr` chunks live back to the Deskline console.
-- **Persistent Interactive PTY (`pty_start`, `pty_write`, `pty_read`, `pty_kill`)** — powered by `portable-pty` so dev servers, REPLs, and interactive CLIs stay alive across tool calls.
-- **Filesystem & Diffs** — `read_file`, `write_file`, `edit_file`, `move_file`, `delete_file`, `list_dir`, `search_files`.
+1. Launch **Deskline Host**.
+2. Pick the folder the AI can use (and choose a safety mode: **Auto-approve reads**, **Ask every action**, or **Full access**).
+3. Click **Start Bridge**.
+   - Works locally at `http://127.0.0.1:47831` immediately.
+   - Click **Go Online (Cloud Link)** to open a free temporary HTTPS link via Cloudflare Quick Tunnel (auto-downloaded once, ~53 MB, no account needed) so cloud AIs on the internet can reach your laptop.
+4. Click **Copy** and paste the generated prompt / MCP config into your AI. Click **Stop** anytime to shut everything down immediately.
+
+## Built-in Endpoints
+
+- `GET /health` — status check (`200 OK`)
+- `POST /api/call` — execute any of the 21 tools (Bearer token required)
+- `POST /api/mcp` — Streamable HTTP JSON-RPC 2.0 MCP server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`)
+- `GET /desk` — ready-to-use `desk` bash/python helper script
+
+## Capabilities Included (21 Tools)
+
+- **Shell (`shell_exec`)** — runs commands with concurrent stdout/stderr reading and timeout enforcement.
+- **Persistent Interactive PTY (`pty_start`, `pty_write`, `pty_read`, `pty_kill`)** — powered by `portable-pty` with blocked-pattern protection.
+- **Filesystem & Diffs** — `read_file`, `write_file`, `edit_file`, `move_file`, `delete_file`, `list_dir`, `search_files` (with symlink/traversal protection).
 - **Git Integration** — `git_status`, `git_diff`.
-- **Process Control** — `process_list`, `process_kill` (via `sysinfo`).
-- **Desktop Automation** — `clipboard_read`, `clipboard_write`, `open_app`, `screenshot`, `system_info`.
-- **One-Click Deep Link** — handles `deskline://pair?url=...&session=...&token=...`.
+- **Process Control** — `process_list` (sorted by memory), `process_kill`.
+- **Desktop Automation** — `clipboard_read`, `clipboard_write`, `open_app`, `screenshot` (JPEG base64), `system_info`.
 
-## One-Command Auto-Setup (Installs Missing Prerequisites Automatically)
-
-- **Windows (PowerShell)**:
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File .\setup.ps1
-  ```
-  Pass `-Build` to compile the `.msi` / `.exe` installer instead of launching dev mode.
-- **macOS / Linux**:
-  ```bash
-  chmod +x ./setup.sh && ./setup.sh
-  ```
-  Pass `--build` to compile `.dmg` / `.AppImage` / `.deb`.
-
-These scripts automatically check for and install missing dependencies (Node.js, Rust/`cargo`, Visual Studio C++ Build Tools & WebView2 on Windows, Xcode CLI tools on macOS, WebKitGTK dev libraries on Linux), run `npm install`, generate default app icons if missing, and launch Deskline Host.
-
-## Manual Prerequisites
-
-1. **Node.js 18+**
-2. **Rust toolchain** (`https://rustup.rs`)
-3. Platform build tools:
-   - **macOS**: `xcode-select --install`
-   - **Windows**: Microsoft C++ Build Tools + WebView2
-   - **Linux (Debian/Ubuntu)**: `sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libxcb1-dev libxrandr2-dev`
+An optional collapsed **Advanced: External Relay** section is also kept for connecting to a hosted Deskline relay URL if desired.
 
 ## Build & Run
+
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+```bash
+# macOS / Linux
+chmod +x ./setup.sh && ./setup.sh
+```
+
+Or manually:
 
 ```bash
 npm install
 npm run dev     # Launches Deskline Host desktop window
 npm run build   # Produces native installer (.dmg / .msi / .AppImage / .deb)
 ```
-
-## Pairing
-
-1. Open your Deskline web console -> **Desktop App** tab.
-2. Copy the Relay URL, Session ID, and Host Token (or click **Open in Deskline Desktop**).
-3. Choose your workspace directory (or check **Enable Full Computer Access** for system-wide access like local Claude Code / Codex).
-4. Click **Connect Host**.

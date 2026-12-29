@@ -9,59 +9,121 @@
   <body>
     <main class="shell">
       <header class="topbar">
-        <h1>Deskline Host</h1>
-        <span id="status-label" class="status idle">Disconnected</span>
+        <div class="brand">
+          <h1>Deskline</h1>
+          <span class="subtitle">Standalone AI Bridge — no website required</span>
+        </div>
+        <span id="status-label" class="status stopped">Stopped</span>
       </header>
 
+      <!-- Step 1 & 2: Setup + Start -->
       <section class="panel">
-        <label class="field full">
-          <span>Quick Paste (optional — paste pairing link or credentials block to auto-fill)</span>
-          <div class="row">
-            <input id="quick-paste" type="text" placeholder="deskline://pair?... or Relay URL / Session ID / Host Token block" />
-            <button id="apply-paste-btn" type="button" class="btn secondary">Fill</button>
-          </div>
-        </label>
-
         <div class="grid">
-          <label class="field">
-            <span>Relay URL</span>
-            <input id="relay-url" type="url" placeholder="https://your-deskline-app.run.app" />
-          </label>
-          <label class="field">
-            <span>Session ID</span>
-            <input id="session-id" type="text" placeholder="Session ID from console" />
-          </label>
           <label class="field full">
-            <span>Host Token (keep private — never share with cloud AIs)</span>
-            <input id="host-token" type="password" placeholder="Private host token" />
-          </label>
-          <label class="field full">
-            <span>Workspace Directory</span>
+            <span>1. Folder the AI is allowed to work in</span>
             <div class="row">
               <input id="workspace-root" type="text" placeholder="Choose a project folder (e.g. C:\Code\my-app)" />
               <button id="browse-btn" type="button" class="btn secondary">Browse</button>
             </div>
           </label>
+
+          <label class="field full">
+            <span>Safety mode</span>
+            <select id="permission-mode">
+              <option value="auto_safe" selected>Auto-approve reads (Recommended) — AI asks before editing or running commands</option>
+              <option value="ask">Ask every action — AI asks before reading, editing, or running anything</option>
+              <option value="full_access">Full access — AI works freely (still blocks dangerous commands like rm -rf /)</option>
+            </select>
+          </label>
         </div>
 
         <label class="checkbox">
           <input id="full-access" type="checkbox" />
-          <span>Enable Full Computer Access (allow paths outside the selected workspace)</span>
+          <span>Allow access outside this folder (Full Computer Access)</span>
         </label>
 
         <div class="actions">
-          <button id="connect-btn" type="button" class="btn primary">Connect Host</button>
-          <button id="disconnect-btn" type="button" class="btn danger" disabled>Disconnect</button>
+          <button id="start-btn" type="button" class="btn primary">Start Bridge</button>
+          <button id="online-btn" type="button" class="btn success" disabled>Go Online (Cloud Link)</button>
+          <button id="stop-btn" type="button" class="btn danger" disabled>Stop</button>
         </div>
+        <p id="tunnel-hint" class="hint">
+          Click <strong>Start Bridge</strong> to run locally. Click <strong>Go Online (Cloud Link)</strong> when you want a cloud AI (Z.ai, Manus, Devin, Claude) on the internet to reach this laptop.
+        </p>
       </section>
 
+      <!-- Pending Approvals (auto-shown only when needed) -->
+      <section id="approvals-panel" class="panel approval-panel hidden">
+        <h2>Waiting for your approval</h2>
+        <div id="approvals-list" class="approvals-list"></div>
+      </section>
+
+      <!-- Step 3: Connect Any AI (shown while running) -->
+      <section id="connect-panel" class="panel hidden">
+        <div class="panel-head">
+          <h2>2. Paste this into your AI</h2>
+          <div class="row-tight">
+            <button id="rotate-token-btn" type="button" class="btn secondary btn-sm">New Token</button>
+            <button id="copy-snippet-btn" type="button" class="btn primary btn-sm">Copy</button>
+          </div>
+        </div>
+
+        <div class="meta-bar">
+          <div>
+            <span class="meta-label">Active URL:</span>
+            <code id="active-url" class="meta-value">-</code>
+          </div>
+        </div>
+
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab active" data-tab="prompt">AI Chat Prompt</button>
+          <button type="button" class="tab" data-tab="mcp">MCP Config</button>
+          <button type="button" class="tab" data-tab="curl">curl / Python</button>
+        </div>
+
+        <pre id="snippet-output" class="snippet"></pre>
+      </section>
+
+      <!-- Activity Log -->
       <section class="panel">
         <div class="panel-head">
           <h2>Activity Log</h2>
           <button id="clear-log-btn" type="button" class="btn secondary btn-sm">Clear</button>
         </div>
-        <pre id="log-output" class="log">Ready to connect.</pre>
+        <pre id="log-output" class="log">Ready. Pick a folder and click Start Bridge.</pre>
       </section>
+
+      <!-- Optional Legacy Relay Mode (collapsed) -->
+      <details class="panel advanced">
+        <summary>Advanced: Connect to an external Deskline relay URL instead</summary>
+        <div class="advanced-body">
+          <label class="field full">
+            <span>Quick Paste (deskline:// link or credentials block)</span>
+            <div class="row">
+              <input id="quick-paste" type="text" placeholder="deskline://pair?..." />
+              <button id="apply-paste-btn" type="button" class="btn secondary">Fill</button>
+            </div>
+          </label>
+          <div class="grid">
+            <label class="field">
+              <span>Relay URL</span>
+              <input id="relay-url" type="url" placeholder="https://your-relay.example.com" />
+            </label>
+            <label class="field">
+              <span>Session ID</span>
+              <input id="session-id" type="text" placeholder="Session ID" />
+            </label>
+            <label class="field full">
+              <span>Host Token (private)</span>
+              <input id="host-token" type="password" placeholder="Private host token" />
+            </label>
+          </div>
+          <div class="actions">
+            <button id="relay-connect-btn" type="button" class="btn secondary">Connect to Relay</button>
+            <button id="relay-disconnect-btn" type="button" class="btn danger" disabled>Disconnect Relay</button>
+          </div>
+        </div>
+      </details>
     </main>
     <script src="app.js"></script>
   </body>
