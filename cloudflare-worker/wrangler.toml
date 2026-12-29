@@ -1,0 +1,12 @@
+name = "deskline-relay"
+main = "worker.js"
+compatibility_date = "2025-03-01"
+
+[durable_objects]
+bindings = [
+  { name = "RELAY_SESSIONS", class_name = "RelaySessionDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelaySessionDO"]

@@ -3,6 +3,8 @@ const invoke = tauri?.core?.invoke;
 const listen = tauri?.event?.listen;
 const openDialog = tauri?.dialog?.open;
 
+const DEFAULT_RELAY = 'https://deskline.issbtrainingschool.app';
+
 const statusLabel = document.getElementById('status-label');
 const workspaceInput = document.getElementById('workspace-root');
 const browseBtn = document.getElementById('browse-btn');
@@ -27,7 +29,7 @@ const tabButtons = Array.from(document.querySelectorAll('.tab'));
 const logOutput = document.getElementById('log-output');
 const clearLogBtn = document.getElementById('clear-log-btn');
 
-// Advanced legacy relay elements
+// Advanced manual relay elements
 const quickPasteInput = document.getElementById('quick-paste');
 const applyPasteBtn = document.getElementById('apply-paste-btn');
 const relayInput = document.getElementById('relay-url');
@@ -41,11 +43,10 @@ const STORAGE_MODE = 'deskline-permission-mode';
 const STORAGE_RELAY = 'deskline-last-relay-url';
 
 const state = {
-  running: false,
+  mode: 'idle', // 'idle' | 'connecting' | 'relay_online' | 'local_running'
+  relayUrl: DEFAULT_RELAY,
+  sessionId: '',
   localUrl: '',
-  publicUrl: null,
-  tunnelProvider: null,
-  tunnelState: 'stopped', // 'stopped' | 'downloading' | 'starting' | 'verifying' | 'online'
   agentToken: '',
   activeTab: 'prompt',
   approvals: new Map(),
@@ -58,76 +59,62 @@ function appendLog(line) {
   logOutput.scrollTop = logOutput.scrollHeight;
 }
 
-function isTunnelBusy() {
-  return (
-    state.tunnelState === 'downloading' ||
-    state.tunnelState === 'starting' ||
-    state.tunnelState === 'verifying'
-  );
-}
-
-function isPublicOnline() {
-  return state.tunnelState === 'online' && Boolean(state.publicUrl);
-}
-
-function getEffectiveUrl() {
-  return state.publicUrl || state.localUrl || 'http://127.0.0.1:47831';
-}
-
 function buildSnippet() {
-  const url = getEffectiveUrl();
   const tok = state.agentToken || '<token>';
-  const isLocal = !state.publicUrl;
 
-  if (state.activeTab === 'mcp') {
-    return JSON.stringify(
-      {
-        mcpServers: {
-          deskline: {
-            type: 'http',
-            url: `${url}/api/mcp`,
-            headers: { Authorization: `Bearer ${tok}` },
+  if (state.mode === 'relay_online') {
+    const base = state.relayUrl;
+    const sid = state.sessionId;
+    const callUrl = `${base}/api/relay/${sid}/call?wait=true`;
+    const mcpUrl = `${base}/api/relay/${sid}/mcp`;
+
+    if (state.activeTab === 'mcp') {
+      return JSON.stringify(
+        {
+          mcpServers: {
+            deskline: {
+              type: 'http',
+              url: mcpUrl,
+              headers: { Authorization: `Bearer ${tok}` },
+            },
           },
         },
-      },
-      null,
-      2
-    );
-  }
+        null,
+        2
+      );
+    }
 
-  if (state.activeTab === 'curl') {
-    return `export DESKLINE_URL="${url}"
+    if (state.activeTab === 'curl') {
+      return `export DESKLINE_URL="${base}"
+export DESKLINE_SESSION="${sid}"
 export DESKLINE_AGENT_TOKEN="${tok}"
 
 # 1. Reachability check
-curl -fsSL "$DESKLINE_URL/health"
+curl -fsSL -m 15 "$DESKLINE_URL/health"
 
-# 2. Run system_info on the laptop via Deskline
-curl -sS -X POST "$DESKLINE_URL/api/call" \\
+# 2. Run system_info on the laptop
+curl -sS -X POST "$DESKLINE_URL/api/relay/$DESKLINE_SESSION/call?wait=true" \\
   -H "Authorization: Bearer $DESKLINE_AGENT_TOKEN" \\
   -H "Content-Type: application/json" \\
   -d '{"tool":"system_info","args":{}}'`;
-  }
+    }
 
-  return `You can operate on my laptop through my Deskline HTTPS bridge (your own shell runs in a cloud sandbox, NOT on my laptop, so always send file/shell operations to the Deskline URL below).${
-    isLocal
-      ? '\n\nNOTE: This is a localhost URL and only works if your shell runs directly on my laptop.'
-      : ''
-  }
+    return `You can operate on my laptop through my permanent Cloudflare Deskline relay (your own shell runs in a cloud sandbox, NOT on my laptop, so always send file/shell commands to the Deskline endpoint below).
 
-export DESKLINE_URL="${url}"
+export DESKLINE_URL="${base}"
+export DESKLINE_SESSION="${sid}"
 export DESKLINE_AGENT_TOKEN="${tok}"
 
-Step 1 — Verify reachability first (if this fails, STOP and tell me immediately):
+Step 1 — Verify reachability first (if this fails, STOP and tell me):
 curl -fsSL -m 15 "$DESKLINE_URL/health"
 
-Step 2 — Optional helper script:
+Step 2 — Optional helper script (works anywhere with bash + python3):
 curl -fsSL -m 15 "$DESKLINE_URL/desk" -o /tmp/desk && chmod +x /tmp/desk
 /tmp/desk info
 /tmp/desk ls .
 
 Or call the API directly:
-POST $DESKLINE_URL/api/call
+POST $DESKLINE_URL/api/relay/$DESKLINE_SESSION/call?wait=true
 Authorization: Bearer $DESKLINE_AGENT_TOKEN
 Content-Type: application/json
 Body: { "tool": "<tool_name>", "args": { ... } }
@@ -140,91 +127,87 @@ Available tools:
 - git_status / git_diff / process_list / process_kill
 - clipboard_read / clipboard_write / open_app / screenshot
 
-Always run Step 1 first, inspect the workspace with list_dir or system_info before editing, and report exact errors if unreachable.`;
+Always run Step 1 first and inspect the workspace with list_dir or system_info before editing.`;
+  }
+
+  // Local-only mode (127.0.0.1)
+  const local = state.localUrl || 'http://127.0.0.1:47831';
+  if (state.activeTab === 'mcp') {
+    return JSON.stringify(
+      {
+        mcpServers: {
+          deskline: {
+            type: 'http',
+            url: `${local}/api/mcp`,
+            headers: { Authorization: `Bearer ${tok}` },
+          },
+        },
+      },
+      null,
+      2
+    );
+  }
+  if (state.activeTab === 'curl') {
+    return `curl -sS -X POST "${local}/api/call" \\
+  -H "Authorization: Bearer ${tok}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"tool":"system_info","args":{}}'`;
+  }
+  return `Local-only endpoint (ONLY for tools running directly on this laptop):
+POST ${local}/api/call
+Authorization: Bearer ${tok}
+Content-Type: application/json
+Body: { "tool": "system_info", "args": {} }`;
 }
 
 function render() {
-  const busy = isTunnelBusy();
-  const online = isPublicOnline();
+  const isIdle = state.mode === 'idle';
+  const isConnecting = state.mode === 'connecting';
+  const isOnline = state.mode === 'relay_online';
+  const isLocal = state.mode === 'local_running';
 
-  startOnlineBtn.disabled = busy || online;
-  startLocalBtn.disabled = state.running || busy;
-  stopBtn.disabled = !state.running && !busy;
+  startOnlineBtn.disabled = !isIdle;
+  startLocalBtn.disabled = !isIdle;
+  stopBtn.disabled = isIdle;
 
-  if (busy) {
-    startOnlineBtn.textContent =
-      state.tunnelState === 'downloading'
-        ? 'Downloading tunnel...'
-        : state.tunnelState === 'verifying'
-          ? 'Verifying public link...'
-          : 'Opening Cloud Link...';
-  } else if (online) {
+  if (isConnecting) {
+    startOnlineBtn.textContent = 'Connecting...';
+    statusLabel.textContent = 'Connecting...';
+    statusLabel.className = 'status busy';
+    tunnelHint.textContent = `Connecting directly to Cloudflare Relay (${state.relayUrl})...`;
+  } else if (isOnline) {
     startOnlineBtn.textContent = 'Online ✓';
-  } else if (state.running) {
-    startOnlineBtn.textContent = 'Go Online (Cloud Link)';
-  } else {
-    startOnlineBtn.textContent = 'Start & Go Online (1 Click)';
-  }
-
-  if (!state.running && !busy) {
-    statusLabel.textContent = 'Stopped';
-    statusLabel.className = 'status stopped';
-    tunnelHint.innerHTML =
-      'Click <strong>Start &amp; Go Online</strong> for cloud AIs (Z.ai, Manus, Devin, Claude web). Use <strong>Local Only</strong> only for tools running directly on this laptop.';
-  } else if (online) {
     statusLabel.textContent = 'Online for Cloud AIs';
     statusLabel.className = 'status online';
-    const expNote =
-      state.tunnelProvider === 'pinggy'
-        ? ' (free Pinggy tunnel — ~60 min per link; click Stop & restart anytime)'
-        : '';
     tunnelHint.innerHTML =
-      `Public HTTPS link <strong>verified live</strong>${expNote}. Click <strong>Copy Cloud AI Prompt</strong> below and paste it into Z.ai / Manus / Devin / Claude.`;
-  } else if (state.tunnelState === 'downloading') {
-    statusLabel.textContent = 'Downloading tunnel...';
-    statusLabel.className = 'status busy';
-    tunnelHint.textContent =
-      'One-time download of Cloudflare Quick Tunnel (~53 MB, free, no account needed).';
-  } else if (state.tunnelState === 'verifying') {
-    statusLabel.textContent = 'Verifying link...';
-    statusLabel.className = 'status busy';
-    tunnelHint.textContent =
-      'Cloudflare created the HTTPS link. Waiting a few seconds for DNS so it is ready to paste...';
-  } else if (state.tunnelState === 'starting') {
-    statusLabel.textContent = 'Opening link...';
-    statusLabel.className = 'status busy';
-    tunnelHint.textContent = 'Requesting a free HTTPS link from Cloudflare...';
-  } else {
+      'Connected directly to your permanent <strong>Cloudflare HTTPS relay</strong> (no tunnels, no 60-min limit). Click <strong>Copy Cloud AI Prompt</strong> below and paste it into GLM / Manus / Devin / Claude.';
+  } else if (isLocal) {
+    startOnlineBtn.textContent = 'Start & Go Online (1 Click)';
     statusLabel.textContent = 'Running locally';
     statusLabel.className = 'status local';
     tunnelHint.innerHTML =
-      'Running on this laptop only (<code>127.0.0.1</code>). Click <strong>Go Online (Cloud Link)</strong> if you want to connect a cloud AI on the internet.';
+      'Running on this laptop only (<code>127.0.0.1</code>). Click <strong>Stop</strong> then <strong>Start &amp; Go Online</strong> to connect cloud AIs.';
+  } else {
+    startOnlineBtn.textContent = 'Start & Go Online (1 Click)';
+    statusLabel.textContent = 'Stopped';
+    statusLabel.className = 'status stopped';
+    tunnelHint.innerHTML =
+      'Click <strong>Start &amp; Go Online</strong> for cloud AIs (Z.ai / GLM, Manus, Devin, Claude web). Uses your permanent Cloudflare HTTPS relay — no tunnels needed.';
   }
 
-  // Only reveal the prompt box once running, and warn clearly if local-only or still opening
-  if (state.running) {
+  if (isOnline || isLocal) {
     connectPanel.classList.remove('hidden');
-    activeUrlEl.textContent = busy ? 'Creating public HTTPS link...' : getEffectiveUrl();
-    snippetOutput.textContent = busy
-      ? 'Please wait a few seconds for your public https://...trycloudflare.com link to be ready...'
-      : buildSnippet();
-
-    copySnippetBtn.disabled = busy;
-    if (busy) {
-      copySnippetBtn.textContent = 'Wait...';
-    } else if (online) {
-      copySnippetBtn.textContent =
-        state.activeTab === 'prompt' ? 'Copy Cloud AI Prompt' : 'Copy';
-    } else {
-      copySnippetBtn.textContent =
-        state.activeTab === 'prompt' ? 'Copy Local Prompt' : 'Copy';
-    }
-
-    if (!busy && !online) {
-      localWarning.classList.remove('hidden');
-    } else {
-      localWarning.classList.add('hidden');
-    }
+    activeUrlEl.textContent = isOnline ? `${state.relayUrl} (session ${state.sessionId})` : state.localUrl;
+    snippetOutput.textContent = buildSnippet();
+    copySnippetBtn.disabled = false;
+    copySnippetBtn.textContent =
+      isOnline && state.activeTab === 'prompt'
+        ? 'Copy Cloud AI Prompt'
+        : isLocal && state.activeTab === 'prompt'
+          ? 'Copy Local Prompt'
+          : 'Copy';
+    if (isLocal) localWarning.classList.remove('hidden');
+    else localWarning.classList.add('hidden');
   } else {
     connectPanel.classList.add('hidden');
     localWarning.classList.add('hidden');
@@ -262,14 +245,14 @@ function render() {
       allow.className = 'btn success btn-sm';
       allow.textContent = 'Approve';
       allow.onclick = async () => {
-        await invoke('resolve_approval', { callId: id, approve: true });
+        await invoke('resolve_approval', { callId: id, approve: true, via: item.via || null });
       };
       const deny = document.createElement('button');
       deny.type = 'button';
       deny.className = 'btn danger btn-sm';
       deny.textContent = 'Deny';
       deny.onclick = async () => {
-        await invoke('resolve_approval', { callId: id, approve: false });
+        await invoke('resolve_approval', { callId: id, approve: false, via: item.via || null });
       };
       btns.appendChild(allow);
       btns.appendChild(deny);
@@ -302,8 +285,11 @@ function savePreferences(cfg) {
 async function syncConfigIfRunning() {
   const cfg = currentConfig();
   savePreferences(cfg);
-  if (state.running && invoke) {
+  if (!invoke) return;
+  if (state.mode === 'local_running') {
     await invoke('update_standalone_config', { config: cfg }).catch(() => {});
+  } else if (state.mode === 'relay_online') {
+    await invoke('update_relay_permission_mode', { mode: cfg.permission_mode }).catch(() => {});
   }
 }
 
@@ -321,24 +307,10 @@ async function init() {
       permissionSelect.value = savedMode;
     }
     const savedRelay = window.localStorage.getItem(STORAGE_RELAY);
-    if (savedRelay) relayInput.value = savedRelay;
+    relayInput.value = savedRelay || DEFAULT_RELAY;
   } catch {
     workspaceInput.value = await invoke('default_workspace').catch(() => '.');
-  }
-
-  try {
-    const st = await invoke('standalone_status');
-    state.running = Boolean(st.running);
-    state.localUrl = st.local_url || '';
-    state.agentToken = st.agent_token || '';
-    const tst = await invoke('tunnel_status');
-    if (tst.active && tst.public_url) {
-      state.tunnelState = 'online';
-      state.publicUrl = tst.public_url;
-      state.tunnelProvider = tst.provider || null;
-    }
-  } catch {
-    // ignore
+    relayInput.value = DEFAULT_RELAY;
   }
 
   await listen('deskline-log', (event) => {
@@ -346,18 +318,24 @@ async function init() {
     appendLog(msg);
   });
 
-  await listen('deskline-server-status', (event) => {
-    state.running = Boolean(event.payload?.running);
-    if (event.payload?.local_url) state.localUrl = event.payload.local_url;
-    render();
+  await listen('deskline-status', (event) => {
+    const connected = Boolean(event.payload?.connected);
+    relayConnectBtn.disabled = connected;
+    relayDisconnectBtn.disabled = !connected;
+    if (!connected && (state.mode === 'relay_online' || state.mode === 'connecting')) {
+      state.mode = 'idle';
+      state.approvals.clear();
+      render();
+    }
   });
 
-  await listen('deskline-tunnel', (event) => {
-    const st = event.payload?.status || 'stopped';
-    state.tunnelState = st;
-    state.publicUrl = event.payload?.public_url || null;
-    state.tunnelProvider = event.payload?.provider || null;
-    render();
+  await listen('deskline-relay-online', (event) => {
+    if (event.payload?.connected) {
+      if (event.payload.relay_url) state.relayUrl = event.payload.relay_url;
+      if (event.payload.session_id) state.sessionId = event.payload.session_id;
+      state.mode = 'relay_online';
+      render();
+    }
   });
 
   await listen('deskline-approval', (event) => {
@@ -375,12 +353,6 @@ async function init() {
     }
   });
 
-  await listen('deskline-status', (event) => {
-    const connected = Boolean(event.payload?.connected);
-    relayConnectBtn.disabled = connected;
-    relayDisconnectBtn.disabled = !connected;
-  });
-
   browseBtn.addEventListener('click', async () => {
     if (!openDialog) return;
     const picked = await openDialog({ directory: true, multiple: false });
@@ -394,21 +366,28 @@ async function init() {
   permissionSelect.addEventListener('change', syncConfigIfRunning);
   fullAccessInput.addEventListener('change', syncConfigIfRunning);
 
-  // ONE-CLICK: start bridge + open Cloudflare public HTTPS link + verify reachability
+  // TRUE 1-CLICK: auto-creates session on permanent Cloudflare Workers relay & connects outbound
   startOnlineBtn.addEventListener('click', async () => {
     try {
       const cfg = currentConfig();
       savePreferences(cfg);
-      state.tunnelState = 'starting';
+      state.mode = 'connecting';
+      state.relayUrl = DEFAULT_RELAY;
       render();
-      const st = await invoke('start_online', { config: cfg });
-      state.running = true;
-      state.localUrl = st.local_url;
-      state.agentToken = st.agent_token;
+      const session = await invoke('start_online', {
+        relayUrl: DEFAULT_RELAY,
+        workspaceRoot: cfg.workspace_root,
+        fullAccess: cfg.full_access,
+        permissionMode: cfg.permission_mode,
+      });
+      state.relayUrl = session.relay_url;
+      state.sessionId = session.session_id;
+      state.agentToken = session.agent_token;
+      state.mode = 'relay_online';
       render();
     } catch (err) {
-      state.tunnelState = 'stopped';
-      appendLog(`Error starting online bridge: ${err}`);
+      state.mode = 'idle';
+      appendLog(`Error connecting to Cloudflare relay: ${err}`);
       render();
     }
   });
@@ -418,9 +397,9 @@ async function init() {
       const cfg = currentConfig();
       savePreferences(cfg);
       const st = await invoke('start_standalone', { config: cfg });
-      state.running = true;
       state.localUrl = st.local_url;
       state.agentToken = st.agent_token;
+      state.mode = 'local_running';
       render();
     } catch (err) {
       appendLog(`Error starting local bridge: ${err}`);
@@ -429,25 +408,31 @@ async function init() {
 
   stopBtn.addEventListener('click', async () => {
     await invoke('stop_standalone');
-    state.running = false;
-    state.tunnelState = 'stopped';
-    state.publicUrl = null;
-    state.tunnelProvider = null;
+    state.mode = 'idle';
+    state.sessionId = '';
+    state.agentToken = '';
     state.approvals.clear();
     render();
+    appendLog('Stopped and revoked session.');
   });
 
   rotateTokenBtn.addEventListener('click', async () => {
-    state.agentToken = await invoke('rotate_agent_token');
-    appendLog('Generated a new token. Old token is no longer valid.');
-    render();
+    try {
+      if (state.mode === 'relay_online') {
+        state.agentToken = await invoke('rotate_relay_agent_token');
+      } else {
+        state.agentToken = await invoke('rotate_agent_token');
+      }
+      appendLog('Generated a new Agent Token. Old token is no longer valid.');
+      render();
+    } catch (err) {
+      appendLog(`Token rotation failed: ${err}`);
+    }
   });
 
   copySnippetBtn.addEventListener('click', async () => {
-    if (isTunnelBusy()) return;
     try {
       await navigator.clipboard.writeText(snippetOutput.textContent || '');
-      const old = copySnippetBtn.textContent;
       copySnippetBtn.textContent = 'Copied!';
       setTimeout(() => render(), 1500);
     } catch {
@@ -468,7 +453,7 @@ async function init() {
     logOutput.textContent = 'Ready.';
   });
 
-  // Legacy external relay helpers
+  // Optional manual relay connection
   function applyPaste(text) {
     const t = (text || '').trim();
     if (!t) return false;

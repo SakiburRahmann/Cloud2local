@@ -4,12 +4,12 @@ mod server;
 mod tools;
 mod tunnel;
 
-use relay::{ConnectionConfig, RelayController};
+use relay::{AutoRelaySession, ConnectionConfig, RelayController};
 use server::{StandaloneConfig, StandaloneServer, StandaloneStatus};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use tunnel::{TunnelManager, TunnelStatus};
 
-// ===== Standalone built-in server commands =====
+// ===== Standalone local server commands =====
 
 #[tauri::command]
 async fn start_standalone(
@@ -24,8 +24,10 @@ async fn start_standalone(
 fn stop_standalone(
     server: State<'_, StandaloneServer>,
     tunnel: State<'_, TunnelManager>,
+    relay: State<'_, RelayController>,
 ) {
     tunnel.stop();
+    relay.stop();
     server.stop();
 }
 
@@ -48,12 +50,31 @@ fn rotate_agent_token(server: State<'_, StandaloneServer>) -> String {
 }
 
 #[tauri::command]
-fn resolve_approval(
+async fn rotate_relay_agent_token(relay: State<'_, RelayController>) -> Result<String, String> {
+    relay.rotate_agent_token().await
+}
+
+#[tauri::command]
+async fn update_relay_permission_mode(
+    relay: State<'_, RelayController>,
+    mode: String,
+) -> Result<(), String> {
+    relay.update_permission_mode(&mode).await
+}
+
+#[tauri::command]
+async fn resolve_approval(
     server: State<'_, StandaloneServer>,
+    relay: State<'_, RelayController>,
     call_id: String,
     approve: bool,
-) -> bool {
-    server.resolve_approval(&call_id, approve)
+    via: Option<String>,
+) -> Result<bool, String> {
+    if via.as_deref() == Some("relay") {
+        relay.approve_call(&call_id, approve).await?;
+        return Ok(true);
+    }
+    Ok(server.resolve_approval(&call_id, approve))
 }
 
 #[tauri::command]
@@ -72,13 +93,15 @@ async fn start_tunnel(
 #[tauri::command]
 async fn start_online(
     app: AppHandle,
-    server: State<'_, StandaloneServer>,
-    tunnel: State<'_, TunnelManager>,
-    config: StandaloneConfig,
-) -> Result<StandaloneStatus, String> {
-    let status = server.start(app.clone(), config).await?;
-    tunnel.start(app, status.port).await?;
-    Ok(status)
+    relay: State<'_, RelayController>,
+    relay_url: Option<String>,
+    workspace_root: String,
+    full_access: bool,
+    permission_mode: String,
+) -> Result<AutoRelaySession, String> {
+    relay
+        .start_auto_relay(app, relay_url, workspace_root, full_access, permission_mode)
+        .await
 }
 
 #[tauri::command]
@@ -91,7 +114,7 @@ fn tunnel_status(tunnel: State<'_, TunnelManager>) -> TunnelStatus {
     tunnel.status()
 }
 
-// ===== Optional external relay mode commands =====
+// ===== Optional manual external relay commands =====
 
 #[tauri::command]
 fn start_host(
@@ -151,6 +174,8 @@ pub fn run() {
             standalone_status,
             update_standalone_config,
             rotate_agent_token,
+            rotate_relay_agent_token,
+            update_relay_permission_mode,
             resolve_approval,
             start_tunnel,
             start_online,
