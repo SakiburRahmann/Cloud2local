@@ -12,7 +12,22 @@ Native desktop host giving cloud coding agents (Z.ai / GLM, Manus, Devin, Remote
 - **Desktop Automation** — `clipboard_read`, `clipboard_write`, `open_app`, `screenshot`, `system_info`.
 - **One-Click Deep Link** — handles `deskline://pair?url=...&session=...&token=...`.
 
-## Prerequisites
+## One-Command Auto-Setup (Installs Missing Prerequisites Automatically)
+
+- **Windows (PowerShell)**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\setup.ps1
+  ```
+  Pass `-Build` to compile the `.msi` / `.exe` installer instead of launching dev mode.
+- **macOS / Linux**:
+  ```bash
+  chmod +x ./setup.sh && ./setup.sh
+  ```
+  Pass `--build` to compile `.dmg` / `.AppImage` / `.deb`.
+
+These scripts automatically check for and install missing dependencies (Node.js, Rust/`cargo`, Visual Studio C++ Build Tools & WebView2 on Windows, Xcode CLI tools on macOS, WebKitGTK dev libraries on Linux), run `npm install`, generate default app icons if missing, and launch Deskline Host.
+
+## Manual Prerequisites
 
 1. **Node.js 18+**
 2. **Rust toolchain** (`https://rustup.rs`)

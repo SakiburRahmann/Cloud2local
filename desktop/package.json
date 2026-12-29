@@ -6,7 +6,9 @@
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build": "tauri build"
+    "build": "tauri build",
+    "setup:win": "powershell -ExecutionPolicy Bypass -File ./setup.ps1",
+    "setup:unix": "bash ./setup.sh"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.2.0"

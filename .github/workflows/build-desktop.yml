@@ -1,0 +1,88 @@
+name: Build Deskline Desktop Installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: '--target universal-apple-darwin'
+          - platform: ubuntu-22.04
+            args: ''
+          - platform: windows-latest
+            args: ''
+
+    runs-on: ${{ matrix.platform }}
+    defaults:
+      run:
+        working-directory: desktop
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libxcb1-dev libxrandr2-dev libssl-dev
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Install npm dependencies
+        run: npm install
+
+      - name: Ensure default app icons exist
+        shell: bash
+        run: |
+          if [ ! -f src-tauri/icons/icon.png ]; then
+            python3 - <<'PY'
+          import struct, zlib
+          w = h = 512
+          raw = bytearray()
+          for y in range(h):
+              raw.append(0)
+              for x in range(w):
+                  border = (116 <= x <= 396 and (136 <= y <= 164 or 308 <= y <= 336)) or (136 <= y <= 336 and (116 <= x <= 144 or 368 <= x <= 396)) or (176 <= x <= 336 and 364 <= y <= 392)
+                  raw.extend((255, 255, 255, 255) if border else (37, 99, 235, 255))
+          def chunk(tag, data):
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+          ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+          with open("src-tauri/app-icon.png", "wb") as f:
+              f.write(png)
+          PY
+            npx tauri icon src-tauri/app-icon.png
+            rm -f src-tauri/app-icon.png
+          fi
+
+      - name: Build Tauri app & publish release assets
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: desktop-v__VERSION__
+          releaseName: 'Deskline Desktop v__VERSION__'
+          releaseBody: 'Pre-built native Deskline Desktop Host installers for Windows, macOS, and Linux — no Rust or compiler setup required.'
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}

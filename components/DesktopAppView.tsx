@@ -13,32 +13,21 @@ interface DesktopAppViewProps {
 type OsTab = 'macos' | 'windows' | 'linux';
 
 const BUILD_COMMANDS: Record<OsTab, string> = {
-  macos: `# 1. Install prerequisites (once)
-xcode-select --install
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# 2. Unzip & run Deskline Desktop Host
+  macos: `# Unzip & auto-install any missing prerequisites (Xcode CLI, Node, Rust)
 unzip deskline-desktop-tauri.zip
 cd deskline-desktop
-npm install
-npm run dev     # Live desktop window
-npm run build   # Builds Deskline.dmg installer`,
-  windows: `# 1. Install Rust (https://rustup.rs) and Microsoft C++ Build Tools (Desktop C++ workload)
-# 2. Extract deskline-desktop-tauri.zip and run in PowerShell:
+chmod +x ./setup.sh && ./setup.sh
+# Add --build to produce Deskline.dmg installer`,
+  windows: `# Extract deskline-desktop-tauri.zip and run in PowerShell
+# Auto-installs Node, Rust, C++ Build Tools, WebView2 & launches Deskline:
 cd deskline-desktop
-npm install
-npm run dev     # Live desktop window
-npm run build   # Builds Deskline .msi / .exe installer`,
-  linux: `# 1. Install WebKitGTK & system tray deps (Ubuntu / Debian)
-sudo apt update && sudo apt install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libxcb1-dev libxrandr2-dev
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# 2. Unzip & run Deskline Desktop Host
+powershell -ExecutionPolicy Bypass -File .\\setup.ps1
+# Add -Build to produce Deskline .msi / .exe installer`,
+  linux: `# Unzip & auto-install any missing prerequisites (WebKitGTK, Node, Rust)
 unzip deskline-desktop-tauri.zip
 cd deskline-desktop
-npm install
-npm run dev     # Live desktop window
-npm run build   # Builds .AppImage and .deb packages`,
+chmod +x ./setup.sh && ./setup.sh
+# Add --build to produce .AppImage and .deb packages`,
 };
 
 const CAPABILITY_ROWS: Array<[string, string, string, string]> = [
