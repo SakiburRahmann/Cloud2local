@@ -4,6 +4,7 @@
 const READ_ONLY_TOOLS = new Set([
   'read_file',
   'list_dir',
+  'glob_files',
   'search_files',
   'git_status',
   'git_diff',
@@ -12,6 +13,7 @@ const READ_ONLY_TOOLS = new Set([
   'clipboard_read',
   'screenshot',
   'system_info',
+  'web_fetch',
 ]);
 
 const DEFAULT_BLOCKED_PATTERNS = [
@@ -27,7 +29,7 @@ const DEFAULT_BLOCKED_PATTERNS = [
 
 const HOST_HEARTBEAT_TTL_MS = 20_000;
 const MAX_CALLS_PER_SESSION = 150;
-const MAX_BODY_BYTES = 512_000;
+const MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MB for large files & patches
 
 const TOOL_SPECS = [
   {
@@ -126,6 +128,21 @@ const TOOL_SPECS = [
     },
   },
   {
+    name: 'multi_edit',
+    description: 'Apply multiple exact text replacements atomically in a single file.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Target file path.' },
+        edits: {
+          type: 'array',
+          description: 'List of { oldText, newText } replacements applied in order.',
+        },
+      },
+      required: ['path', 'edits'],
+    },
+  },
+  {
     name: 'move_file',
     description: 'Move or rename a file or directory on the local machine.',
     inputSchema: {
@@ -158,14 +175,29 @@ const TOOL_SPECS = [
     },
   },
   {
+    name: 'glob_files',
+    description: 'Find files matching a glob pattern (e.g. **/*.ts, src/*.rs) in the workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Glob pattern such as **/*.tsx or *.json.' },
+        path: { type: 'string', description: 'Optional subdirectory to search.' },
+        maxResults: { type: 'number', description: 'Maximum results (default 200).' },
+      },
+      required: ['pattern'],
+    },
+  },
+  {
     name: 'search_files',
     description: 'Search text across files inside the local workspace.',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Case-insensitive text query to find.' },
+        query: { type: 'string', description: 'Text query to find.' },
         path: { type: 'string', description: 'Optional subdirectory to scope search.' },
-        maxResults: { type: 'number', description: 'Maximum matches to return (default 50).' },
+        filePattern: { type: 'string', description: 'Optional filename glob filter (e.g. *.ts).' },
+        caseSensitive: { type: 'boolean', description: 'Set true for case-sensitive search.' },
+        maxResults: { type: 'number', description: 'Maximum matches to return (default 100).' },
       },
       required: ['query'],
     },
@@ -203,6 +235,18 @@ const TOOL_SPECS = [
   },
   { name: 'screenshot', description: 'Capture screen as a JPEG base64 image.', inputSchema: { type: 'object', properties: {} } },
   { name: 'system_info', description: 'Inspect local OS, CPU/RAM, workspace root, and git branch.', inputSchema: { type: 'object', properties: {} } },
+  {
+    name: 'web_fetch',
+    description: 'Fetch a URL via HTTP GET from the local computer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'HTTP/HTTPS URL to fetch.' },
+        maxChars: { type: 'number', description: 'Maximum characters to return (default 100000).' },
+      },
+      required: ['url'],
+    },
+  },
 ];
 
 const TOOL_NAME_SET = new Set(TOOL_SPECS.map((t) => t.name));
@@ -292,20 +336,28 @@ CMD="\${1:-info}"
 shift || true
 
 python3 - "$CMD" "$@" <<'PY'
-import json, os, sys, urllib.request
+import json, os, sys, time, urllib.error, urllib.request
 
 url = os.environ["DESKLINE_URL"].rstrip("/")
 sid = os.environ["DESKLINE_SESSION"]
 tok = os.environ["DESKLINE_AGENT_TOKEN"]
 cmd = sys.argv[1]
 rest = sys.argv[2:]
+headers = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "User-Agent": "Deskline-CLI/2.0"}
 
 if cmd == "run":
-    tool, args = "shell_exec", {"command": " ".join(rest)}
+    tool, args = "shell_exec", {"command": " ".join(rest), "timeoutMs": 600000}
 elif cmd == "read":
-    tool, args = "read_file", {"path": rest[0]}
+    args = {"path": rest[0]}
+    if len(rest) > 1:
+        args["startLine"] = int(rest[1])
+    if len(rest) > 2:
+        args["endLine"] = int(rest[2])
+    tool = "read_file"
 elif cmd == "ls":
     tool, args = "list_dir", {"path": rest[0] if rest else "."}
+elif cmd == "glob":
+    tool, args = "glob_files", {"pattern": rest[0], "path": rest[1] if len(rest) > 1 else "."}
 elif cmd == "search":
     tool, args = "search_files", {"query": rest[0], "path": rest[1] if len(rest) > 1 else "."}
 elif cmd == "write":
@@ -316,6 +368,8 @@ elif cmd == "mv":
     tool, args = "move_file", {"path": rest[0], "destination": rest[1]}
 elif cmd == "rm":
     tool, args = "delete_file", {"path": rest[0]}
+elif cmd == "fetch":
+    tool, args = "web_fetch", {"url": rest[0]}
 elif cmd == "info":
     tool, args = "system_info", {}
 elif cmd == "status":
@@ -323,17 +377,36 @@ elif cmd == "status":
 elif cmd == "diff":
     tool, args = "git_diff", {}
 else:
-    sys.stderr.write("Usage: desk {info|ls|read|write|edit|mv|rm|search|run|status|diff} [args]\\n")
+    sys.stderr.write("Usage: desk {info|ls|glob|read|write|edit|mv|rm|search|run|status|diff|fetch} [args]\\n")
     sys.exit(1)
 
 req = urllib.request.Request(
     f"{url}/api/relay/{sid}/call?wait=true",
     data=json.dumps({"tool": tool, "args": args, "source": "desk-cli"}).encode("utf-8"),
-    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "User-Agent": "Deskline-CLI/2.0"},
+    headers=headers,
     method="POST",
 )
-with urllib.request.urlopen(req, timeout=120) as res:
-    print(json.dumps(json.loads(res.read().decode("utf-8")), indent=2))
+try:
+    with urllib.request.urlopen(req, timeout=60) as res:
+        payload = json.loads(res.read().decode("utf-8"))
+except urllib.error.HTTPError as err:
+    payload = json.loads(err.read().decode("utf-8"))
+
+# Auto-poll for long-running commands (>45s) up to 10 minutes
+if payload.get("timeout") and payload.get("call", {}).get("id"):
+    call_id = payload["call"]["id"]
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        time.sleep(2)
+        poll_req = urllib.request.Request(f"{url}/api/relay/{sid}/calls/{call_id}", headers=headers, method="GET")
+        with urllib.request.urlopen(poll_req, timeout=30) as pres:
+            pbody = json.loads(pres.read().decode("utf-8"))
+        st = pbody.get("call", {}).get("status")
+        if st in ("completed", "error", "denied", "blocked"):
+            payload = {"ok": st == "completed", "call": pbody["call"], "polled": True}
+            break
+
+print(json.dumps(payload, indent=2))
 PY
 `;
 }
@@ -628,10 +701,17 @@ export class RelaySessionDO {
       const stream = body.stream === 'stderr' ? 'stderr' : 'stdout';
       const prev = call.result || {};
       const existing = prev[stream] || '';
-      call.result = { ...prev, [stream]: (existing + String(body.data || '')).slice(-120_000) };
+      call.result = { ...prev, [stream]: (existing + String(body.data || '')).slice(-512_000) };
       call.updatedAt = Date.now();
       await this.save();
       return jsonResp({ ok: true });
+    }
+
+    // GET /api/relay/:id/calls/:callId (agent or host — poll long-running calls)
+    if (action === 'calls' && parts[4] && method === 'GET') {
+      const call = this.session.calls.find((c) => c.id === parts[4]);
+      if (!call) return jsonResp({ error: 'Tool call not found.' }, 404);
+      return jsonResp({ call });
     }
 
     // POST /api/relay/:id/result (host only)
@@ -657,7 +737,7 @@ export class RelaySessionDO {
     if (action === 'call' && method === 'POST') {
       if (this.session.revoked) return jsonResp({ error: 'Session has been revoked.' }, 410);
       const raw = await req.text();
-      if (raw.length > MAX_BODY_BYTES) return jsonResp({ error: 'Payload exceeds 512 KB limit.' }, 413);
+      if (raw.length > MAX_BODY_BYTES) return jsonResp({ error: 'Payload exceeds 10 MB limit.' }, 413);
       let body;
       try {
         body = JSON.parse(raw);

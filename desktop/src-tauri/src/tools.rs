@@ -162,9 +162,11 @@ pub async fn execute_tool(
         "read_file" => read_file(ctx, args),
         "write_file" => write_file(ctx, args),
         "edit_file" => edit_file(ctx, args),
+        "multi_edit" => multi_edit(ctx, args),
         "delete_file" => delete_file(ctx, args),
         "move_file" => move_file(ctx, args),
         "list_dir" => list_dir(ctx, args),
+        "glob_files" => glob_files(ctx, args),
         "search_files" => search_files(ctx, args),
         "git_status" => run_git(ctx, &["status", "--short", "--branch"]),
         "git_diff" => run_git(ctx, &["diff", "--stat"]),
@@ -208,6 +210,7 @@ pub async fn execute_tool(
         "open_app" => open_target(args),
         "screenshot" => capture_screenshot(),
         "system_info" => system_info(ctx),
+        "web_fetch" => web_fetch(client, args).await,
         other => Err(format!("Unsupported tool: {other}")),
     };
 
@@ -260,8 +263,8 @@ async fn run_shell_streaming(
     let timeout_ms = args
         .get("timeoutMs")
         .and_then(|v| v.as_u64())
-        .unwrap_or(60_000)
-        .clamp(1_000, 300_000);
+        .unwrap_or(120_000)
+        .clamp(1_000, 600_000);
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
@@ -316,11 +319,11 @@ async fn run_shell_streaming(
     loop {
         while let Ok((stream, chunk)) = rx.try_recv() {
             if stream == "stdout" {
-                if stdout_buf.len() < 120_000 {
+                if stdout_buf.len() < 512_000 {
                     stdout_buf.push_str(&chunk);
                     post_chunk(client, relay_url, session_id, host_token, call_id, "stdout", &chunk).await;
                 }
-            } else if stderr_buf.len() < 60_000 {
+            } else if stderr_buf.len() < 256_000 {
                 stderr_buf.push_str(&chunk);
                 post_chunk(client, relay_url, session_id, host_token, call_id, "stderr", &chunk).await;
             }
@@ -355,11 +358,11 @@ async fn run_shell_streaming(
     // Flush any final buffered lines emitted right before exit
     while let Ok((stream, chunk)) = rx.try_recv() {
         if stream == "stdout" {
-            if stdout_buf.len() < 120_000 {
+            if stdout_buf.len() < 512_000 {
                 stdout_buf.push_str(&chunk);
                 post_chunk(client, relay_url, session_id, host_token, call_id, "stdout", &chunk).await;
             }
-        } else if stderr_buf.len() < 60_000 {
+        } else if stderr_buf.len() < 256_000 {
             stderr_buf.push_str(&chunk);
             post_chunk(client, relay_url, session_id, host_token, call_id, "stderr", &chunk).await;
         }
@@ -376,15 +379,56 @@ fn read_file(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
     let rel = args.get("path").and_then(|v| v.as_str()).ok_or("Missing path")?;
     let path = ctx.resolve_path(rel)?;
     let raw = fs::read_to_string(&path).map_err(|e| format!("Read failed: {e}"))?;
+    let total_bytes = raw.len();
+    let lines: Vec<&str> = raw.lines().collect();
+    let total_lines = lines.len();
+
     let start = args.get("startLine").and_then(|v| v.as_u64()).map(|n| n as usize);
     let end = args.get("endLine").and_then(|v| v.as_u64()).map(|n| n as usize);
     if start.is_some() || end.is_some() {
-        let lines: Vec<&str> = raw.lines().collect();
-        let s = start.unwrap_or(1).saturating_sub(1);
-        let e = end.unwrap_or(lines.len()).min(lines.len());
-        return Ok(json!({ "content": lines.get(s..e).unwrap_or(&[]).join("\n") }));
+        let s = start.unwrap_or(1).max(1);
+        let s_idx = s.saturating_sub(1).min(total_lines);
+        let e_idx = end.unwrap_or(total_lines).min(total_lines);
+        let slice = lines.get(s_idx..e_idx).unwrap_or(&[]).join("\n");
+        return Ok(json!({
+            "content": slice,
+            "startLine": s,
+            "endLine": e_idx,
+            "totalLines": total_lines,
+            "bytes": total_bytes
+        }));
     }
-    Ok(json!({ "content": raw }))
+
+    const MAX_FULL_READ_BYTES: usize = 400_000;
+    if total_bytes > MAX_FULL_READ_BYTES {
+        let mut out = String::new();
+        let mut last_line = 0usize;
+        for (idx, line) in lines.iter().enumerate() {
+            if out.len() + line.len() + 1 > MAX_FULL_READ_BYTES {
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+            last_line = idx + 1;
+        }
+        return Ok(json!({
+            "content": out,
+            "truncated": true,
+            "startLine": 1,
+            "endLine": last_line,
+            "totalLines": total_lines,
+            "bytes": total_bytes,
+            "note": format!("File is {total_bytes} bytes ({total_lines} lines). Pass startLine/endLine to read remaining chunks.")
+        }));
+    }
+
+    Ok(json!({
+        "content": raw,
+        "totalLines": total_lines,
+        "bytes": total_bytes
+    }))
 }
 
 fn write_file(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
@@ -415,6 +459,39 @@ fn edit_file(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
     fs::write(&path, &next).map_err(|e| format!("Write failed: {e}"))?;
     Ok(json!({
         "message": format!("Updated {rel}"),
+        "diff": build_line_diff(&previous, &next)
+    }))
+}
+
+fn multi_edit(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
+    let rel = args.get("path").and_then(|v| v.as_str()).ok_or("Missing path")?;
+    let edits = args
+        .get("edits")
+        .and_then(|v| v.as_array())
+        .ok_or("Missing edits array")?;
+    if edits.is_empty() {
+        return Err("edits array cannot be empty".into());
+    }
+    let path = ctx.resolve_path(rel)?;
+    let previous = fs::read_to_string(&path).map_err(|e| format!("Read failed: {e}"))?;
+    let mut next = previous.clone();
+    for (idx, item) in edits.iter().enumerate() {
+        let old_text = item
+            .get("oldText")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("Edit #{idx} missing oldText"))?;
+        let new_text = item
+            .get("newText")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("Edit #{idx} missing newText"))?;
+        if !next.contains(old_text) {
+            return Err(format!("Edit #{idx} oldText not found in {rel}"));
+        }
+        next = next.replacen(old_text, new_text, 1);
+    }
+    fs::write(&path, &next).map_err(|e| format!("Write failed: {e}"))?;
+    Ok(json!({
+        "message": format!("Applied {} edits to {rel}", edits.len()),
         "diff": build_line_diff(&previous, &next)
     }))
 }
@@ -474,16 +551,136 @@ fn list_dir(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
     Ok(json!({ "entries": entries }))
 }
 
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn dp(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+        let mut pi = pi;
+        let mut ti = ti;
+        while pi < p.len() {
+            if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
+                while pi < p.len() && p[pi] == '*' {
+                    pi += 1;
+                }
+                if pi < p.len() && p[pi] == '/' {
+                    if dp(p, t, pi + 1, ti) {
+                        return true;
+                    }
+                }
+                for k in ti..=t.len() {
+                    if dp(p, t, pi, k) {
+                        return true;
+                    }
+                }
+                return false;
+            } else if p[pi] == '*' {
+                pi += 1;
+                for k in ti..=t.len() {
+                    if k > ti && t[k - 1] == '/' {
+                        break;
+                    }
+                    if dp(p, t, pi, k) {
+                        return true;
+                    }
+                }
+                return false;
+            } else if p[pi] == '?' {
+                if ti >= t.len() || t[ti] == '/' {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            } else {
+                if ti >= t.len() || p[pi].to_ascii_lowercase() != t[ti].to_ascii_lowercase() {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+        }
+        ti == t.len()
+    }
+    dp(&p, &t, 0, 0)
+}
+
+fn glob_files(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
+    let pattern = args
+        .get("pattern")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing glob pattern")?
+        .replace('\\', "/");
+    let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+    let max_results = args
+        .get("maxResults")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(200)
+        .min(1000) as usize;
+    let abs = ctx.resolve_path(rel)?;
+    let mut files = Vec::new();
+    let match_name_only = !pattern.contains('/');
+
+    for entry in WalkDir::new(&abs)
+        .max_depth(12)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !IGNORED_DIRS.contains(&name.as_ref())
+        })
+        .flatten()
+    {
+        if files.len() >= max_results {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let item_rel = entry
+            .path()
+            .strip_prefix(&ctx.workspace_root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let target = if match_name_only {
+            entry.file_name().to_string_lossy().to_string()
+        } else {
+            item_rel.clone()
+        };
+        if glob_match(&pattern, &target) {
+            files.push(json!({
+                "path": item_rel,
+                "size": entry.metadata().map(|m| m.len()).unwrap_or(0)
+            }));
+        }
+    }
+    Ok(json!({ "files": files, "count": files.len() }))
+}
+
 fn search_files(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
     let query = args.get("query").and_then(|v| v.as_str()).ok_or("Missing query")?;
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-    let max_results = args.get("maxResults").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+    let file_pattern = args
+        .get("filePattern")
+        .and_then(|v| v.as_str())
+        .map(|s| s.replace('\\', "/"));
+    let case_sensitive = args
+        .get("caseSensitive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_results = args
+        .get("maxResults")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100)
+        .min(500) as usize;
     let abs = ctx.resolve_path(rel)?;
-    let needle = query.to_lowercase();
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
     let mut matches = Vec::new();
 
     for entry in WalkDir::new(&abs)
-        .max_depth(6)
+        .max_depth(10)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
@@ -497,20 +694,31 @@ fn search_files(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
         if !entry.file_type().is_file() {
             continue;
         }
+        if let Some(ref pat) = file_pattern {
+            let fname = entry.file_name().to_string_lossy();
+            if !glob_match(pat, &fname) {
+                continue;
+            }
+        }
+        if entry.metadata().map(|m| m.len()).unwrap_or(0) > 5_000_000 {
+            continue;
+        }
         let Ok(content) = fs::read_to_string(entry.path()) else {
             continue;
         };
-        if content.len() > 1_000_000 {
-            continue;
-        }
         let item_rel = entry
             .path()
             .strip_prefix(&ctx.workspace_root)
             .unwrap_or(entry.path())
             .to_string_lossy()
-            .to_string();
+            .replace('\\', "/");
         for (idx, line) in content.lines().enumerate() {
-            if line.to_lowercase().contains(&needle) {
+            let hit = if case_sensitive {
+                line.contains(&needle)
+            } else {
+                line.to_lowercase().contains(&needle)
+            };
+            if hit {
                 matches.push(json!({
                     "path": item_rel,
                     "line": idx + 1,
@@ -577,11 +785,20 @@ fn open_target(args: &Value) -> Result<Value, String> {
     let target = args
         .get("target")
         .and_then(|v| v.as_str())
-        .ok_or("Missing target URL or application path")?;
+        .ok_or("Missing target URL or application path")?
+        .trim();
+    if target.is_empty() {
+        return Err("Target cannot be empty".into());
+    }
     #[cfg(target_os = "macos")]
     let status = Command::new("open").arg(target).status();
     #[cfg(target_os = "windows")]
-    let status = Command::new("cmd").args(["/C", "start", "", target]).status();
+    let status = {
+        // Avoid cmd.exe shell interpolation (&, |, >, <, ^) by using rundll32 FileProtocolHandler
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", target])
+            .status()
+    };
     #[cfg(target_os = "linux")]
     let status = Command::new("xdg-open").arg(target).status();
     match status {
@@ -589,6 +806,44 @@ fn open_target(args: &Value) -> Result<Value, String> {
         Ok(s) => Err(format!("Open exited with status {s}")),
         Err(e) => Err(format!("Open failed: {e}")),
     }
+}
+
+async fn web_fetch(client: &Client, args: &Value) -> Result<Value, String> {
+    let url = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing url")?
+        .trim();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("Only http:// and https:// URLs are supported".into());
+    }
+    let max_chars = args
+        .get("maxChars")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100_000)
+        .min(500_000) as usize;
+    let resp = client
+        .get(url)
+        .header("User-Agent", "Deskline-Host/2.0")
+        .send()
+        .await
+        .map_err(|e| format!("Fetch failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = resp.text().await.map_err(|e| format!("Body read failed: {e}"))?;
+    let truncated = body.len() > max_chars;
+    let content: String = body.chars().take(max_chars).collect();
+    Ok(json!({
+        "status": status,
+        "contentType": content_type,
+        "truncated": truncated,
+        "content": content
+    }))
 }
 
 fn capture_screenshot() -> Result<Value, String> {

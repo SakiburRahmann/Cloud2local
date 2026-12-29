@@ -15,11 +15,12 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 pub const DEFAULT_PORT: u16 = 47831;
-const MAX_HTTP_BODY: usize = 1024 * 1024; // 1 MB
+const MAX_HTTP_BODY: usize = 10 * 1024 * 1024; // 10 MB
 
 const READ_ONLY_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
+    "glob_files",
     "search_files",
     "git_status",
     "git_diff",
@@ -28,6 +29,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "clipboard_read",
     "screenshot",
     "system_info",
+    "web_fetch",
 ];
 
 const DEFAULT_BLOCKED_PATTERNS: &[&str] = &[
@@ -780,6 +782,18 @@ fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "multi_edit",
+            "description": "Apply multiple exact text replacements atomically in a single file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Target file path." },
+                    "edits": { "type": "array", "description": "Array of { oldText, newText } edits." }
+                },
+                "required": ["path", "edits"]
+            }
+        },
+        {
             "name": "move_file",
             "description": "Move or rename a file or directory.",
             "inputSchema": {
@@ -812,14 +826,29 @@ fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "glob_files",
+            "description": "Find files matching a glob pattern (e.g. **/*.ts, *.rs).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Glob pattern." },
+                    "path": { "type": "string", "description": "Optional directory." },
+                    "maxResults": { "type": "number", "description": "Max results (default 200)." }
+                },
+                "required": ["pattern"]
+            }
+        },
+        {
             "name": "search_files",
-            "description": "Case-insensitive text search across files.",
+            "description": "Text search across files with optional filename glob filter.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search text." },
                     "path": { "type": "string", "description": "Optional directory." },
-                    "maxResults": { "type": "number", "description": "Max matches (default 50)." }
+                    "filePattern": { "type": "string", "description": "Optional filename glob (e.g. *.rs)." },
+                    "caseSensitive": { "type": "boolean", "description": "Case-sensitive search." },
+                    "maxResults": { "type": "number", "description": "Max matches (default 100)." }
                 },
                 "required": ["query"]
             }
@@ -856,6 +885,18 @@ fn tools_list_json() -> Value {
             }
         },
         { "name": "screenshot", "description": "Capture screen as a JPEG base64 image.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "system_info", "description": "Inspect OS, CPU/RAM, workspace root, and git branch.", "inputSchema": { "type": "object", "properties": {} } }
+        { "name": "system_info", "description": "Inspect OS, CPU/RAM, workspace root, and git branch.", "inputSchema": { "type": "object", "properties": {} } },
+        {
+            "name": "web_fetch",
+            "description": "Fetch a URL via HTTP GET from the local computer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "HTTP/HTTPS URL." },
+                    "maxChars": { "type": "number", "description": "Max chars (default 100000)." }
+                },
+                "required": ["url"]
+            }
+        }
     ])
 }

@@ -119,13 +119,13 @@ Authorization: Bearer $DESKLINE_AGENT_TOKEN
 Content-Type: application/json
 Body: { "tool": "<tool_name>", "args": { ... } }
 
-Available tools:
-- system_info / list_dir / search_files / read_file
-- write_file / edit_file / move_file / delete_file
-- shell_exec ({ "command": "..." })
+Available tools (24 total — supports large files up to 10 MB & long commands up to 10 min):
+- system_info / list_dir / glob_files / search_files / read_file (supports startLine/endLine)
+- write_file / edit_file / multi_edit / move_file / delete_file
+- shell_exec ({ "command": "...", "timeoutMs": 600000 }) — if wait=true returns HTTP 202, poll GET $DESKLINE_URL/api/relay/$DESKLINE_SESSION/calls/<callId> (or use /tmp/desk run which auto-polls)
 - pty_start / pty_write / pty_read / pty_kill
 - git_status / git_diff / process_list / process_kill
-- clipboard_read / clipboard_write / open_app / screenshot
+- clipboard_read / clipboard_write / open_app / screenshot / web_fetch
 
 Always run Step 1 first and inspect the workspace with list_dir or system_info before editing.`;
   }
