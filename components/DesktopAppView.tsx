@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Download, ExternalLink, Monitor, ShieldCheck, Terminal } from 'lucide-react';
 import { buildDesktopDeepLink, SnippetContext } from '@/lib/snippets';
 import { CodeSnippetBlock } from './CodeSnippetBlock';
@@ -31,7 +31,7 @@ chmod +x ./setup.sh && ./setup.sh
 };
 
 const CAPABILITY_ROWS: Array<[string, string, string, string]> = [
-  ['Streaming shell (shell_exec)', 'Live chunked', 'Buffered', 'Not available'],
+  ['Streaming shell (shell_exec)', 'Live chunked', 'Live chunked', 'Not available'],
   ['Persistent interactive PTY sessions', 'Full (portable-pty)', 'Not available', 'Not available'],
   ['Filesystem read / write / edit / move', 'Yes (scoped or full)', 'Yes (scoped or full)', 'Yes (folder only)'],
   ['Recursive search & directory tree', 'Yes (native Rust)', 'Yes', 'Yes'],
@@ -39,7 +39,7 @@ const CAPABILITY_ROWS: Array<[string, string, string, string]> = [
   ['Process list & kill', 'Built-in (sysinfo)', 'Via shell_exec', 'Not available'],
   ['Clipboard read / write', 'Built-in (arboard)', 'Not available', 'Not available'],
   ['Open URLs / local apps', 'Built-in', 'Via shell_exec', 'Not available'],
-  ['Desktop screen capture metadata', 'Built-in', 'Not available', 'Not available'],
+  ['Desktop screenshot (JPEG base64)', 'Built-in', 'Not available', 'Not available'],
   ['Deep-link pairing (deskline://)', 'Yes', 'No', 'No'],
   ['System tray & OS notifications', 'Yes (Tauri v2)', 'No', 'No'],
 ];
@@ -48,8 +48,15 @@ export function DesktopAppView({
   snippetCtx,
   hostConnectedDesktop,
 }: DesktopAppViewProps) {
-  const [osTab, setOsTab] = useState<OsTab>('macos');
+  const [osTab, setOsTab] = useState<OsTab>('windows');
   const deepLink = buildDesktopDeepLink(snippetCtx);
+
+  useEffect(() => {
+    const ua = navigator.userAgent.toLowerCase();
+    if (ua.includes('mac')) setOsTab('macos');
+    else if (ua.includes('linux')) setOsTab('linux');
+    else setOsTab('windows');
+  }, []);
 
   return (
     <div className="space-y-8">

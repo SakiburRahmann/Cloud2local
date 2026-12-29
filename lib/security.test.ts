@@ -51,6 +51,14 @@ test('evaluatePolicy enforces ask, auto_safe, full_access, and blocked rules', (
     evaluatePolicy('shell_exec', { command: 'rm -rf /' }, 'full_access', DEFAULT_BLOCKED_PATTERNS).action,
     'blocked'
   );
+  assert.equal(
+    evaluatePolicy('pty_start', { command: 'rm -rf /' }, 'full_access', DEFAULT_BLOCKED_PATTERNS).action,
+    'blocked'
+  );
+  assert.equal(
+    evaluatePolicy('pty_write', { ptyId: '1', data: 'rm -rf /\n' }, 'full_access', DEFAULT_BLOCKED_PATTERNS).action,
+    'blocked'
+  );
 });
 
 test('normalizeToolCall validates allowed tools and rejects invalid payloads', () => {

@@ -84,6 +84,8 @@ export interface ToolCallResult {
     height: number;
     format: string;
     previewBytes: number;
+    mimeType?: string;
+    dataBase64?: string;
   };
   system?: {
     hostname: string;

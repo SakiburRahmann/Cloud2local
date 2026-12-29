@@ -32,6 +32,7 @@ impl RelayController {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        self.pty.kill_all();
     }
 
     pub fn start(&self, app: AppHandle, cfg: ConnectionConfig) {
@@ -56,43 +57,130 @@ impl RelayController {
                 pty,
             };
 
+            let hb_url = format!("{relay_url}/api/relay/{}/heartbeat", cfg.session_id);
+            let hostname = System::host_name().unwrap_or_else(|| "local-host".into());
+            let hb_payload = json!({
+                "transport": "desktop",
+                "hostname": hostname,
+                "platform": format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
+                "workspaceRoot": cfg.workspace_root,
+                "fullAccess": cfg.full_access,
+                "nodeVersion": "Tauri v2 Native (Rust)",
+                "gitBranch": ctx.git_branch()
+            });
+
+            // Verify connection with an initial heartbeat before claiming Connected
             let _ = app.emit(
                 "deskline-log",
-                json!({ "level": "info", "message": format!("Connected to {relay_url} ({})", cfg.session_id) }),
+                json!({ "level": "info", "message": format!("Connecting to {relay_url} ({})...", cfg.session_id) }),
             );
+            match client
+                .post(&hb_url)
+                .bearer_auth(&cfg.host_token)
+                .json(&hb_payload)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let _ = app.emit("deskline-status", json!({ "connected": true }));
+                    let _ = app.emit(
+                        "deskline-log",
+                        json!({ "level": "ok", "message": format!("Connected to {relay_url} ({})", cfg.session_id) }),
+                    );
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let msg = if status.as_u16() == 401 || status.as_u16() == 403 {
+                        format!("Authentication failed (HTTP {status}). Check Session ID and Host Token.")
+                    } else if status.as_u16() == 404 {
+                        format!("Relay endpoint not found (HTTP 404). Make sure your Relay URL is running.")
+                    } else if status.as_u16() == 410 {
+                        "Session has been revoked.".to_string()
+                    } else {
+                        format!("Relay returned HTTP {status}.")
+                    };
+                    let _ = app.emit("deskline-log", json!({ "level": "error", "message": msg }));
+                    running.store(false, Ordering::SeqCst);
+                    let _ = app.emit("deskline-status", json!({ "connected": false }));
+                    return;
+                }
+                Err(err) => {
+                    let _ = app.emit(
+                        "deskline-log",
+                        json!({ "level": "error", "message": format!("Could not reach relay: {err}") }),
+                    );
+                    running.store(false, Ordering::SeqCst);
+                    let _ = app.emit("deskline-status", json!({ "connected": false }));
+                    return;
+                }
+            }
 
-            let mut hb_tick = 0u32;
-            while running.load(Ordering::SeqCst) {
-                if hb_tick % 12 == 0 {
+            // Keep heartbeats alive independently so long shell commands don't mark the host offline
+            let hb_running = Arc::clone(&running);
+            let hb_client = client.clone();
+            let hb_app = app.clone();
+            let hb_token = cfg.host_token.clone();
+            let hb_url_bg = hb_url.clone();
+            let hb_ctx = ctx.clone();
+            let hb_workspace = cfg.workspace_root.clone();
+            let hb_full_access = cfg.full_access;
+            let hb_task = tauri::async_runtime::spawn(async move {
+                let mut consecutive_errors = 0u32;
+                while hb_running.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_secs(7)).await;
+                    if !hb_running.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let hostname = System::host_name().unwrap_or_else(|| "local-host".into());
-                    let hb_url = format!("{relay_url}/api/relay/{}/heartbeat", cfg.session_id);
-                    let hb_res = client
-                        .post(&hb_url)
-                        .bearer_auth(&cfg.host_token)
+                    let hb_res = hb_client
+                        .post(&hb_url_bg)
+                        .bearer_auth(&hb_token)
                         .json(&json!({
                             "transport": "desktop",
                             "hostname": hostname,
                             "platform": format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
-                            "workspaceRoot": cfg.workspace_root,
-                            "fullAccess": cfg.full_access,
+                            "workspaceRoot": hb_workspace,
+                            "fullAccess": hb_full_access,
                             "nodeVersion": "Tauri v2 Native (Rust)",
-                            "gitBranch": ctx.git_branch()
+                            "gitBranch": hb_ctx.git_branch()
                         }))
                         .send()
                         .await;
-                    if let Ok(resp) = hb_res {
-                        if resp.status().as_u16() == 410 || resp.status().as_u16() == 401 {
-                            let _ = app.emit(
+                    match hb_res {
+                        Ok(resp) if resp.status().is_success() => {
+                            consecutive_errors = 0;
+                        }
+                        Ok(resp) if resp.status().as_u16() == 410 || resp.status().as_u16() == 401 || resp.status().as_u16() == 403 => {
+                            let _ = hb_app.emit(
                                 "deskline-log",
                                 json!({ "level": "error", "message": "Session revoked or unauthorized. Disconnected." }),
                             );
-                            running.store(false, Ordering::SeqCst);
+                            hb_running.store(false, Ordering::SeqCst);
                             break;
+                        }
+                        Ok(resp) => {
+                            consecutive_errors += 1;
+                            if consecutive_errors == 1 || consecutive_errors % 5 == 0 {
+                                let _ = hb_app.emit(
+                                    "deskline-log",
+                                    json!({ "level": "warn", "message": format!("Heartbeat warning (HTTP {}). Retrying...", resp.status()) }),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            consecutive_errors += 1;
+                            if consecutive_errors == 1 || consecutive_errors % 5 == 0 {
+                                let _ = hb_app.emit(
+                                    "deskline-log",
+                                    json!({ "level": "warn", "message": format!("Heartbeat lost ({err}). Retrying...") }),
+                                );
+                            }
                         }
                     }
                 }
-                hb_tick = hb_tick.wrapping_add(1);
+            });
 
+            while running.load(Ordering::SeqCst) {
                 let poll_url = format!("{relay_url}/api/relay/{}/poll", cfg.session_id);
                 if let Ok(resp) = client
                     .get(&poll_url)
@@ -108,45 +196,47 @@ impl RelayController {
                         running.store(false, Ordering::SeqCst);
                         break;
                     }
-                    if let Ok(body) = resp.json::<Value>().await {
-                        if let Some(calls) = body.get("calls").and_then(|v| v.as_array()) {
-                            for call in calls {
-                                let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                let tool = call.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-                                let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.json::<Value>().await {
+                            if let Some(calls) = body.get("calls").and_then(|v| v.as_array()) {
+                                for call in calls {
+                                    let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                    let tool = call.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                                    let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
 
-                                let _ = app.emit(
-                                    "deskline-log",
-                                    json!({ "level": "run", "message": format!("Running {tool} ({call_id})") }),
-                                );
+                                    let _ = app.emit(
+                                        "deskline-log",
+                                        json!({ "level": "run", "message": format!("Running {tool} ({call_id})") }),
+                                    );
 
-                                let (ok, result) = execute_tool(
-                                    &ctx,
-                                    tool,
-                                    &args,
-                                    call_id,
-                                    &client,
-                                    &relay_url,
-                                    &cfg.session_id,
-                                    &cfg.host_token,
-                                )
-                                .await;
-
-                                let res_url = format!("{relay_url}/api/relay/{}/result", cfg.session_id);
-                                let _ = client
-                                    .post(&res_url)
-                                    .bearer_auth(&cfg.host_token)
-                                    .json(&json!({ "callId": call_id, "ok": ok, "result": result }))
-                                    .send()
+                                    let (ok, result) = execute_tool(
+                                        &ctx,
+                                        tool,
+                                        &args,
+                                        call_id,
+                                        &client,
+                                        &relay_url,
+                                        &cfg.session_id,
+                                        &cfg.host_token,
+                                    )
                                     .await;
 
-                                let _ = app.emit(
-                                    "deskline-log",
-                                    json!({
-                                        "level": if ok { "ok" } else { "error" },
-                                        "message": format!("Finished {tool} ({})", if ok { "ok" } else { "error" })
-                                    }),
-                                );
+                                    let res_url = format!("{relay_url}/api/relay/{}/result", cfg.session_id);
+                                    let _ = client
+                                        .post(&res_url)
+                                        .bearer_auth(&cfg.host_token)
+                                        .json(&json!({ "callId": call_id, "ok": ok, "result": result }))
+                                        .send()
+                                        .await;
+
+                                    let _ = app.emit(
+                                        "deskline-log",
+                                        json!({
+                                            "level": if ok { "ok" } else { "error" },
+                                            "message": format!("Finished {tool} ({})", if ok { "ok" } else { "error" })
+                                        }),
+                                    );
+                                }
                             }
                         }
                     }
@@ -155,6 +245,8 @@ impl RelayController {
                 tokio::time::sleep(Duration::from_millis(600)).await;
             }
 
+            hb_task.abort();
+            ctx.pty.kill_all();
             let _ = app.emit("deskline-status", json!({ "connected": false }));
         });
     }

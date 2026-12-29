@@ -59,8 +59,16 @@ export function evaluatePolicy(
   mode: PermissionMode,
   blockedPatterns: string[]
 ): PolicyDecision {
-  if (tool === 'shell_exec' && args.command) {
-    const hit = matchesBlockedPattern(args.command, blockedPatterns);
+  const commandToCheck =
+    tool === 'shell_exec'
+      ? args.command
+      : tool === 'pty_start'
+        ? args.command
+        : tool === 'pty_write'
+          ? args.data
+          : undefined;
+  if (commandToCheck) {
+    const hit = matchesBlockedPattern(commandToCheck, blockedPatterns);
     if (hit) {
       return {
         action: 'blocked',

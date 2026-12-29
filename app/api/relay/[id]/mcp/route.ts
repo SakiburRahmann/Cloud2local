@@ -61,6 +61,15 @@ export async function POST(
     });
   }
 
+  // Per MCP / JSON-RPC 2.0 spec, notifications (like notifications/initialized) must not receive an error response
+  if (method === 'notifications/initialized' || (typeof method === 'string' && method.startsWith('notifications/'))) {
+    return new NextResponse(null, { status: 202 });
+  }
+
+  if (method === 'ping') {
+    return rpcOk(body.id, {});
+  }
+
   if (method === 'tools/list') {
     return rpcOk(body.id, {
       tools: TOOL_SPECS.map((spec) => ({

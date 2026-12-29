@@ -154,4 +154,12 @@ impl PtyManager {
             .map_err(|e| format!("Failed to kill PTY process: {e}"))?;
         Ok(json!({ "ptyId": pty_id, "message": format!("Terminated PTY session {pty_id}") }))
     }
+
+    pub fn kill_all(&self) {
+        if let Ok(mut guard) = self.sessions.lock() {
+            for (_, mut session) in guard.drain() {
+                let _ = session.child.kill();
+            }
+        }
+    }
 }

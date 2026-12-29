@@ -18,6 +18,9 @@ export async function POST(
   if (!auth || auth.role !== 'host') {
     return NextResponse.json({ error: 'Host authorization required.' }, { status: 403 });
   }
+  if (auth.session.revoked) {
+    return NextResponse.json({ error: 'Session has been revoked.' }, { status: 410 });
+  }
 
   let body: { callId?: unknown; ok?: unknown; result?: unknown };
   try {

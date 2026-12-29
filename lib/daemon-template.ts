@@ -94,7 +94,20 @@ function buildLineDiff(before, after) {
   return out.slice(0, 400).join('\\n');
 }
 
-async function execShell(command, cwd, timeoutMs = 60_000) {
+async function postChunk(callId, stream, data) {
+  if (!callId || !data) return;
+  try {
+    await fetch(\`\${RELAY_URL}/api/relay/\${SESSION_ID}/chunk\`, {
+      method: 'POST',
+      headers: HEADERS,
+      body: JSON.stringify({ callId, stream, data: String(data).slice(0, 16_384) }),
+    });
+  } catch {
+    // Best-effort live streaming
+  }
+}
+
+async function execShell(command, cwd, timeoutMs = 60_000, callId = '') {
   const targetCwd = cwd ? resolveSafePath(cwd) : WORKSPACE_ROOT;
   const clampedTimeout = Math.max(1000, Math.min(300_000, Number(timeoutMs) || 60_000));
   return await new Promise((resolve) => {
@@ -114,10 +127,14 @@ async function execShell(command, cwd, timeoutMs = 60_000) {
     }, clampedTimeout);
 
     child.stdout.on('data', (chunk) => {
-      stdout = trimOutput(stdout + chunk.toString('utf8'));
+      const text = chunk.toString('utf8');
+      stdout = trimOutput(stdout + text);
+      void postChunk(callId, 'stdout', text);
     });
     child.stderr.on('data', (chunk) => {
-      stderr = trimOutput(stderr + chunk.toString('utf8'));
+      const text = chunk.toString('utf8');
+      stderr = trimOutput(stderr + text);
+      void postChunk(callId, 'stderr', text);
     });
     child.on('error', (err) => {
       clearTimeout(timer);
@@ -202,7 +219,7 @@ async function executeCall(call) {
 
   switch (tool) {
     case 'shell_exec':
-      return await execShell(args.command, args.cwd, args.timeoutMs);
+      return await execShell(args.command, args.cwd, args.timeoutMs, call.id);
     case 'read_file': {
       const target = resolveSafePath(args.path);
       const raw = await fs.readFile(target, 'utf8');
@@ -244,6 +261,13 @@ async function executeCall(call) {
     case 'search_files': {
       const matches = await searchInWorkspace(args.query, args.path || '.', args.maxResults || 50);
       return { matches };
+    }
+    case 'move_file': {
+      const src = resolveSafePath(args.path);
+      const dst = resolveSafePath(args.destination);
+      await fs.mkdir(path.dirname(dst), { recursive: true });
+      await fs.rename(src, dst);
+      return { message: \`Moved \${args.path} -> \${args.destination}\` };
     }
     case 'delete_file': {
       const target = resolveSafePath(args.path);

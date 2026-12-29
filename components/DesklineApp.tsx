@@ -106,6 +106,14 @@ export function DesklineApp() {
       const data = await res.json();
       setSession(data.session);
       setHostToken(data.hostToken);
+      try {
+        window.sessionStorage.setItem(
+          'deskline-active-session',
+          JSON.stringify({ sessionId: data.session.id, hostToken: data.hostToken })
+        );
+      } catch {
+        // Ignore storage errors
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to create session.');
     } finally {
@@ -117,6 +125,32 @@ export function DesklineApp() {
     let cancelled = false;
     async function init() {
       try {
+        // Restore this tab's active session across accidental reloads
+        try {
+          const savedRaw = window.sessionStorage.getItem('deskline-active-session');
+          if (savedRaw) {
+            const saved = JSON.parse(savedRaw) as { sessionId?: string; hostToken?: string };
+            if (saved.sessionId && saved.hostToken) {
+              const check = await fetch(`/api/relay/${saved.sessionId}`, {
+                headers: { Authorization: `Bearer ${saved.hostToken}` },
+              });
+              if (check.ok) {
+                const checkData = await check.json();
+                if (checkData.session?.role === 'host' && !checkData.session.revoked) {
+                  if (!cancelled) {
+                    setSession(checkData.session);
+                    setHostToken(saved.hostToken);
+                    setLoading(false);
+                  }
+                  return;
+                }
+              }
+            }
+          }
+        } catch {
+          // Fall through to creating a fresh session
+        }
+
         const res = await fetch('/api/relay/sessions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -129,6 +163,14 @@ export function DesklineApp() {
         if (!cancelled) {
           setSession(data.session);
           setHostToken(data.hostToken);
+          try {
+            window.sessionStorage.setItem(
+              'deskline-active-session',
+              JSON.stringify({ sessionId: data.session.id, hostToken: data.hostToken })
+            );
+          } catch {
+            // Ignore storage errors
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -378,6 +420,14 @@ export function DesklineApp() {
     }
     setSession(data.session);
     setHostToken(token);
+    try {
+      window.sessionStorage.setItem(
+        'deskline-active-session',
+        JSON.stringify({ sessionId, hostToken: token })
+      );
+    } catch {
+      // Ignore storage errors
+    }
   }
 
   const currentTabLabel = NAV_ITEMS.find((i) => i.key === activeTab)?.label || 'Overview';

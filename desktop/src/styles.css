@@ -59,6 +59,21 @@ body {
   font-weight: 600;
 }
 
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.btn-sm {
+  padding: 4px 10px;
+  font-size: 11px;
+}
+
+.status.connecting {
+  color: #1d4ed8;
+}
+
 .grid {
   display: grid;
   grid-template-columns: 1fr 1fr;

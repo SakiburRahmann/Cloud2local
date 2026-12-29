@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use sysinfo::{Pid, System};
 use walkdir::WalkDir;
 
@@ -40,11 +41,66 @@ fn normalize_path(base: &Path, input: &str) -> PathBuf {
     out
 }
 
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return strip_windows_verbatim(canon);
+    }
+    // Walk up to the nearest existing ancestor so new files inside symlinked dirs are still checked safely
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        } else {
+            break;
+        }
+        if let Some(parent) = cursor.parent() {
+            cursor = parent;
+        } else {
+            break;
+        }
+    }
+    let mut base = fs::canonicalize(cursor)
+        .map(strip_windows_verbatim)
+        .unwrap_or_else(|_| cursor.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+fn is_path_within_root(target: &Path, root: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let t = target.to_string_lossy().to_lowercase();
+        let r = root.to_string_lossy().to_lowercase();
+        let r_trimmed = r.trim_end_matches(['\\', '/']);
+        t == r_trimmed || t.starts_with(&format!("{r_trimmed}\\")) || t.starts_with(&format!("{r_trimmed}/"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        target == root || target.starts_with(root)
+    }
+}
+
 impl ToolContext {
     pub fn resolve_path(&self, raw: &str) -> Result<PathBuf, String> {
-        let root = normalize_path(&self.workspace_root, ".");
-        let target = normalize_path(&root, raw);
-        if self.full_access || target == root || target.starts_with(&root) {
+        let root_norm = normalize_path(&self.workspace_root, ".");
+        let root = canonicalize_best_effort(&root_norm);
+        let target_norm = normalize_path(&root, raw);
+        let target = canonicalize_best_effort(&target_norm);
+        if self.full_access || is_path_within_root(&target, &root) {
             Ok(target)
         } else {
             Err(format!(
@@ -198,6 +254,12 @@ async fn run_shell_streaming(
         ctx.workspace_root.clone()
     };
 
+    let timeout_ms = args
+        .get("timeoutMs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(60_000)
+        .clamp(1_000, 300_000);
+
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("cmd.exe");
@@ -218,37 +280,92 @@ async fn run_shell_streaming(
         .spawn()
         .map_err(|e| format!("Failed to execute command: {e}"))?;
 
+    // Drain stdout and stderr concurrently on separate threads so large stderr output cannot deadlock
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(&'static str, String)>();
+    let out_thread = child.stdout.take().map(|stdout| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().flatten() {
+                if tx.send(("stdout", format!("{line}\n"))).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    let err_thread = child.stderr.take().map(|stderr| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().flatten() {
+                if tx.send(("stderr", format!("{line}\n"))).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    drop(tx);
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut stdout_buf = String::new();
     let mut stderr_buf = String::new();
+    let mut timed_out = false;
+    let exit_code: Option<i32>;
 
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().flatten() {
-            let chunk = format!("{line}\n");
-            stdout_buf.push_str(&chunk);
-            post_chunk(client, relay_url, session_id, host_token, call_id, "stdout", &chunk).await;
-            if stdout_buf.len() > 120_000 {
-                break;
+    loop {
+        while let Ok((stream, chunk)) = rx.try_recv() {
+            if stream == "stdout" {
+                if stdout_buf.len() < 120_000 {
+                    stdout_buf.push_str(&chunk);
+                    post_chunk(client, relay_url, session_id, host_token, call_id, "stdout", &chunk).await;
+                }
+            } else if stderr_buf.len() < 60_000 {
+                stderr_buf.push_str(&chunk);
+                post_chunk(client, relay_url, session_id, host_token, call_id, "stderr", &chunk).await;
             }
         }
+
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("Failed checking command status: {e}"))?
+        {
+            exit_code = status.code();
+            break;
+        }
+
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            stderr_buf.push_str(&format!("\nCommand timed out after {timeout_ms}ms\n"));
+            exit_code = Some(124);
+            break;
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if let Some(stderr) = child.stderr.take() {
-        for line in BufReader::new(stderr).lines().flatten() {
-            let chunk = format!("{line}\n");
+
+    if let Some(t) = out_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = err_thread {
+        let _ = t.join();
+    }
+    // Flush any final buffered lines emitted right before exit
+    while let Ok((stream, chunk)) = rx.try_recv() {
+        if stream == "stdout" {
+            if stdout_buf.len() < 120_000 {
+                stdout_buf.push_str(&chunk);
+                post_chunk(client, relay_url, session_id, host_token, call_id, "stdout", &chunk).await;
+            }
+        } else if stderr_buf.len() < 60_000 {
             stderr_buf.push_str(&chunk);
             post_chunk(client, relay_url, session_id, host_token, call_id, "stderr", &chunk).await;
-            if stderr_buf.len() > 60_000 {
-                break;
-            }
         }
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("Failed waiting for command: {e}"))?;
     Ok(json!({
         "stdout": stdout_buf,
         "stderr": stderr_buf,
-        "exitCode": status.code().unwrap_or(0)
+        "exitCode": exit_code.unwrap_or(if timed_out { 124 } else { 0 })
     }))
 }
 
@@ -424,7 +541,6 @@ fn process_list() -> Result<Value, String> {
     let mut list: Vec<Value> = sys
         .processes()
         .iter()
-        .take(60)
         .map(|(pid, proc_)| {
             json!({
                 "pid": pid.as_u32(),
@@ -434,9 +550,8 @@ fn process_list() -> Result<Value, String> {
             })
         })
         .collect();
-    list.sort_by(|a, b| {
-        b["memoryBytes"].as_u64().cmp(&a["memoryBytes"].as_u64())
-    });
+    list.sort_by(|a, b| b["memoryBytes"].as_u64().cmp(&a["memoryBytes"].as_u64()));
+    list.truncate(60);
     Ok(json!({ "processes": list }))
 }
 
@@ -477,15 +592,42 @@ fn capture_screenshot() -> Result<Value, String> {
     let screens = Screen::all().map_err(|e| format!("Screen enumeration failed: {e}"))?;
     let screen = screens.first().ok_or("No display detected")?;
     let image = screen.capture().map_err(|e| format!("Screen capture failed: {e}"))?;
-    let png_bytes = image.as_raw().to_vec();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let orig_w = image.width();
+    let orig_h = image.height();
+
+    // Downscale wide displays to max 1280px and encode as compact JPEG so it fits cleanly over JSON relays
+    let dyn_img = screenshots::image::DynamicImage::ImageRgba8(image);
+    let scaled = if orig_w > 1280 {
+        let target_h = ((orig_h as u64 * 1280) / orig_w as u64).max(1) as u32;
+        dyn_img.resize(1280, target_h, screenshots::image::imageops::FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+    let out_w = scaled.width();
+    let out_h = scaled.height();
+    let rgb = scaled.to_rgb8();
+
+    let mut jpeg_bytes = Vec::new();
+    let mut encoder = screenshots::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 75);
+    encoder
+        .encode(
+            rgb.as_raw(),
+            out_w,
+            out_h,
+            screenshots::image::ColorType::Rgb8,
+        )
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
     Ok(json!({
-        "message": format!("Captured {}x{} display", image.width(), image.height()),
+        "message": format!("Captured {orig_w}x{orig_h} display (encoded {out_w}x{out_h} JPEG, {} KB)", jpeg_bytes.len() / 1024),
         "screenshot": {
-            "width": image.width(),
-            "height": image.height(),
-            "format": "rgba-base64",
-            "previewBytes": b64.len()
+            "width": out_w,
+            "height": out_h,
+            "format": "jpeg-base64",
+            "mimeType": "image/jpeg",
+            "previewBytes": jpeg_bytes.len(),
+            "dataBase64": b64
         }
     }))
 }
