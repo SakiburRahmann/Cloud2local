@@ -329,7 +329,7 @@ else:
 req = urllib.request.Request(
     f"{url}/api/relay/{sid}/call?wait=true",
     data=json.dumps({"tool": tool, "args": args, "source": "desk-cli"}).encode("utf-8"),
-    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "User-Agent": "Deskline-CLI/2.0"},
     method="POST",
 )
 with urllib.request.urlopen(req, timeout=120) as res:

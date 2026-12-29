@@ -83,6 +83,7 @@ def local(tool: str, **args):
         headers={
             "Authorization": f"Bearer {TOKEN}",
             "Content-Type": "application/json",
+            "User-Agent": "Deskline-CLI/2.0",
         },
         method="POST",
     )
