@@ -70,6 +70,18 @@ async fn start_tunnel(
 }
 
 #[tauri::command]
+async fn start_online(
+    app: AppHandle,
+    server: State<'_, StandaloneServer>,
+    tunnel: State<'_, TunnelManager>,
+    config: StandaloneConfig,
+) -> Result<StandaloneStatus, String> {
+    let status = server.start(app.clone(), config).await?;
+    tunnel.start(app, status.port).await?;
+    Ok(status)
+}
+
+#[tauri::command]
 fn stop_tunnel(tunnel: State<'_, TunnelManager>) {
     tunnel.stop();
 }
@@ -141,6 +153,7 @@ pub fn run() {
             rotate_agent_token,
             resolve_approval,
             start_tunnel,
+            start_online,
             stop_tunnel,
             tunnel_status,
             start_host,

@@ -43,12 +43,12 @@
         </label>
 
         <div class="actions">
-          <button id="start-btn" type="button" class="btn primary">Start Bridge</button>
-          <button id="online-btn" type="button" class="btn success" disabled>Go Online (Cloud Link)</button>
+          <button id="start-online-btn" type="button" class="btn primary">Start &amp; Go Online (1 Click)</button>
+          <button id="start-local-btn" type="button" class="btn secondary">Local Only</button>
           <button id="stop-btn" type="button" class="btn danger" disabled>Stop</button>
         </div>
         <p id="tunnel-hint" class="hint">
-          Click <strong>Start Bridge</strong> to run locally. Click <strong>Go Online (Cloud Link)</strong> when you want a cloud AI (Z.ai, Manus, Devin, Claude) on the internet to reach this laptop.
+          Click <strong>Start &amp; Go Online</strong> for cloud AIs (Z.ai, Manus, Devin, Claude web). Use <strong>Local Only</strong> only for tools running directly on this laptop.
         </p>
       </section>
 
@@ -66,6 +66,10 @@
             <button id="rotate-token-btn" type="button" class="btn secondary btn-sm">New Token</button>
             <button id="copy-snippet-btn" type="button" class="btn primary btn-sm">Copy</button>
           </div>
+        </div>
+
+        <div id="local-warning" class="warn-banner hidden">
+          Warning: This URL is <strong>local only</strong> (<code>127.0.0.1</code>) and will <strong>NOT</strong> work in Z.ai, Manus, Devin, or other cloud AIs. Click <strong>Start &amp; Go Online</strong> first.
         </div>
 
         <div class="meta-bar">

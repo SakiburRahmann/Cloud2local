@@ -4,6 +4,7 @@ use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
@@ -11,12 +12,15 @@ use tauri::{AppHandle, Emitter};
 pub struct TunnelStatus {
     pub active: bool,
     pub public_url: Option<String>,
+    pub provider: Option<String>,
 }
 
 #[derive(Clone, Default)]
 pub struct TunnelManager {
     child: Arc<Mutex<Option<Child>>>,
     public_url: Arc<Mutex<Option<String>>>,
+    provider: Arc<Mutex<Option<String>>>,
+    generation: Arc<AtomicU64>,
 }
 
 fn managed_binary_path() -> Option<PathBuf> {
@@ -28,9 +32,9 @@ fn managed_binary_path() -> Option<PathBuf> {
     Some(path)
 }
 
-fn find_system_cloudflared() -> Option<PathBuf> {
+fn find_system_bin(name: &str) -> Option<PathBuf> {
     let cmd = if cfg!(target_os = "windows") { "where" } else { "which" };
-    let out = Command::new(cmd).arg("cloudflared").output().ok()?;
+    let out = Command::new(cmd).arg(name).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -60,7 +64,7 @@ fn cloudflared_download_url() -> Result<&'static str, String> {
 }
 
 async fn ensure_cloudflared(app: &AppHandle) -> Result<PathBuf, String> {
-    if let Some(sys) = find_system_cloudflared() {
+    if let Some(sys) = find_system_bin("cloudflared") {
         return Ok(sys);
     }
     let target = managed_binary_path().ok_or("Could not determine local app data directory.")?;
@@ -75,7 +79,7 @@ async fn ensure_cloudflared(app: &AppHandle) -> Result<PathBuf, String> {
     );
     let _ = app.emit(
         "deskline-tunnel",
-        json!({ "status": "downloading", "public_url": null }),
+        json!({ "status": "downloading", "public_url": null, "provider": "cloudflare" }),
     );
 
     if let Some(parent) = target.parent() {
@@ -115,22 +119,77 @@ async fn ensure_cloudflared(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-fn extract_trycloudflare_url(line: &str) -> Option<String> {
+fn extract_https_url_matching(line: &str, allowed_suffixes: &[&str], blocked: &[&str]) -> Option<String> {
     let needle = "https://";
     let mut start = 0;
     while let Some(idx) = line[start..].find(needle) {
         let abs = start + idx;
         let rest = &line[abs..];
         let end = rest
-            .find(|c: char| c.is_whitespace() || c == '|' || c == '"' || c == '\'' || c == ')')
+            .find(|c: char| c.is_whitespace() || c == '|' || c == '"' || c == '\'' || c == ')' || c == '>')
             .unwrap_or(rest.len());
-        let candidate = &rest[..end];
-        if candidate.contains(".trycloudflare.com") && !candidate.contains("api.trycloudflare.com") {
-            return Some(candidate.trim_end_matches('/').to_string());
+        let candidate = rest[..end].trim_end_matches('/').to_lowercase();
+        let host = candidate.strip_prefix("https://").unwrap_or("");
+        let is_blocked = blocked.iter().any(|b| host.contains(b));
+        let is_allowed = allowed_suffixes.iter().any(|s| host.ends_with(s));
+        if is_allowed && !is_blocked {
+            return Some(candidate);
         }
         start = abs + needle.len();
     }
     None
+}
+
+fn extract_pinggy_url(line: &str) -> Option<String> {
+    extract_https_url_matching(
+        line,
+        &[".run.pinggy-free.link", ".free.pinggy.net"],
+        &["dashboard.pinggy.io"],
+    )
+}
+
+fn extract_trycloudflare_url(line: &str) -> Option<String> {
+    extract_https_url_matching(
+        line,
+        &[".trycloudflare.com"],
+        &["api.trycloudflare.com"],
+    )
+}
+
+async fn verify_public_health(url: &str, max_attempts: usize, delay_ms: u64) -> bool {
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .unwrap_or_default();
+    let health_url = format!("{url}/health");
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    if text.contains("Deskline") || text.contains("\"ok\":true") || text.contains("\"ok\": true") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
 }
 
 impl TunnelManager {
@@ -145,10 +204,19 @@ impl TunnelManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        TunnelStatus { active, public_url }
+        let provider = self
+            .provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        TunnelStatus {
+            active,
+            public_url,
+            provider,
+        }
     }
 
-    pub fn stop(&self) {
+    fn kill_child_only(&self) {
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
@@ -158,15 +226,131 @@ impl TunnelManager {
         if let Ok(mut url_guard) = self.public_url.lock() {
             *url_guard = None;
         }
+        if let Ok(mut prov_guard) = self.provider.lock() {
+            *prov_guard = None;
+        }
     }
 
-    pub async fn start(&self, app: AppHandle, local_port: u16) -> Result<(), String> {
-        self.stop();
+    pub fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.kill_child_only();
+    }
 
-        let bin = ensure_cloudflared(&app).await?;
+    async fn try_pinggy(&self, app: &AppHandle, local_port: u16, my_gen: u64) -> Result<String, String> {
+        let ssh_bin = find_system_bin("ssh").ok_or("ssh command not found on this system")?;
+        let null_hosts = if cfg!(target_os = "windows") { "NUL" } else { "/dev/null" };
+
+        let _ = app.emit(
+            "deskline-log",
+            json!({ "level": "info", "message": "Opening instant HTTPS link via SSH tunnel (Pinggy)..." }),
+        );
+
+        let mut cmd = Command::new(&ssh_bin);
+        cmd.args([
+            "-T",
+            "-p",
+            "443",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            &format!("UserKnownHostsFile={null_hosts}"),
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-R",
+            &format!("0:127.0.0.1:{local_port}"),
+            "free.pinggy.io",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        apply_no_window(&mut cmd);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed starting ssh tunnel: {e}"))?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            let _ = child.kill();
+            return Err("Cancelled".into());
+        }
+
+        if let Ok(mut guard) = self.child.lock() {
+            *guard = Some(child);
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let spawn_reader = |stream: Box<dyn std::io::Read + Send>, tx: tokio::sync::mpsc::UnboundedSender<String>| {
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines().flatten() {
+                    if let Some(u) = extract_pinggy_url(&line) {
+                        let _ = tx.send(u);
+                    }
+                }
+            });
+        };
+        if let Some(s) = stdout {
+            spawn_reader(Box::new(s), tx.clone());
+        }
+        if let Some(s) = stderr {
+            spawn_reader(Box::new(s), tx.clone());
+        }
+        drop(tx);
+
+        // Prefer .run.pinggy-free.link if both arrive within a short window
+        let first_url = tokio::time::timeout(std::time::Duration::from_secs(12), rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| "Pinggy did not return a public URL in time".to_string())?;
+
+        let mut best_url = first_url;
+        if !best_url.ends_with(".run.pinggy-free.link") {
+            if let Ok(Some(second_url)) = tokio::time::timeout(std::time::Duration::from_millis(800), rx.recv()).await {
+                if second_url.ends_with(".run.pinggy-free.link") {
+                    best_url = second_url;
+                }
+            }
+        }
+        // Keep draining channel in background so pipe stays clear until exit
+        std::thread::spawn(move || while rx.blocking_recv().is_some() {});
+
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            return Err("Cancelled".into());
+        }
+
         let _ = app.emit(
             "deskline-tunnel",
-            json!({ "status": "starting", "public_url": null }),
+            json!({ "status": "verifying", "public_url": best_url, "provider": "pinggy" }),
+        );
+        let _ = app.emit(
+            "deskline-log",
+            json!({ "level": "info", "message": format!("Verifying public link {best_url}...") }),
+        );
+
+        if verify_public_health(&best_url, 6, 1500).await {
+            return Ok(best_url);
+        }
+
+        self.kill_child_only();
+        Err(format!("Pinggy URL {best_url} did not pass live /health check"))
+    }
+
+    async fn try_cloudflare(&self, app: &AppHandle, local_port: u16, my_gen: u64) -> Result<String, String> {
+        let bin = ensure_cloudflared(app).await?;
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            return Err("Cancelled".into());
+        }
+
+        let _ = app.emit(
+            "deskline-tunnel",
+            json!({ "status": "starting", "public_url": null, "provider": "cloudflare" }),
         );
         let _ = app.emit(
             "deskline-log",
@@ -180,15 +364,10 @@ impl TunnelManager {
             &format!("http://127.0.0.1:{local_port}"),
             "--no-autoupdate",
         ])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        apply_no_window(&mut cmd);
 
         let mut child = cmd
             .spawn()
@@ -197,58 +376,134 @@ impl TunnelManager {
         let stderr = child.stderr.take();
         let stdout = child.stdout.take();
 
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            let _ = child.kill();
+            return Err("Cancelled".into());
+        }
+
         if let Ok(mut guard) = self.child.lock() {
             *guard = Some(child);
         }
 
-        let url_arc = Arc::clone(&self.public_url);
-        let app_err = app.clone();
-        let child_arc = Arc::clone(&self.child);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         if let Some(err_stream) = stderr {
+            let tx_err = tx.clone();
             std::thread::spawn(move || {
-                let mut found = false;
                 for line in BufReader::new(err_stream).lines().flatten() {
-                    if !found {
-                        if let Some(url) = extract_trycloudflare_url(&line) {
-                            found = true;
-                            if let Ok(mut g) = url_arc.lock() {
-                                *g = Some(url.clone());
-                            }
-                            let _ = app_err.emit(
-                                "deskline-tunnel",
-                                json!({ "status": "online", "public_url": url }),
-                            );
-                            let _ = app_err.emit(
-                                "deskline-log",
-                                json!({ "level": "ok", "message": format!("Public link ready: {url}") }),
-                            );
-                        }
+                    if let Some(u) = extract_trycloudflare_url(&line) {
+                        let _ = tx_err.send(u);
                     }
-                }
-                // Tunnel exited
-                let was_active = child_arc
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .is_some();
-                if let Ok(mut g) = url_arc.lock() {
-                    *g = None;
-                }
-                if was_active || found {
-                    let _ = app_err.emit(
-                        "deskline-tunnel",
-                        json!({ "status": "stopped", "public_url": null }),
-                    );
                 }
             });
         }
-
-        // Drain stdout quietly so the pipe never fills
         if let Some(out_stream) = stdout {
             std::thread::spawn(move || {
                 for _ in BufReader::new(out_stream).lines().flatten() {}
             });
         }
+        drop(tx);
+
+        let url = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| "Cloudflare did not return a public URL in time".to_string())?;
+        std::thread::spawn(move || while rx.blocking_recv().is_some() {});
+
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            return Err("Cancelled".into());
+        }
+
+        let _ = app.emit(
+            "deskline-tunnel",
+            json!({ "status": "verifying", "public_url": url, "provider": "cloudflare" }),
+        );
+        let _ = app.emit(
+            "deskline-log",
+            json!({ "level": "info", "message": format!("Verifying Cloudflare link {url} (waiting for DNS)...") }),
+        );
+
+        // Wait a few seconds before the first lookup to avoid poisoning Windows negative DNS cache
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            return Err("Cancelled".into());
+        }
+
+        if verify_public_health(&url, 10, 2000).await {
+            return Ok(url);
+        }
+
+        self.kill_child_only();
+        Err(format!("Cloudflare URL {url} did not resolve or pass /health check"))
+    }
+
+    pub async fn start(&self, app: AppHandle, local_port: u16) -> Result<(), String> {
+        self.stop();
+        let my_gen = self.generation.load(Ordering::SeqCst);
+        let _ = app.emit(
+            "deskline-tunnel",
+            json!({ "status": "starting", "public_url": null, "provider": null }),
+        );
+
+        // Spawn supervisor task so the UI stays responsive and receives live progress events
+        let mgr = self.clone();
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn(async move {
+            // 1) Try instant SSH tunnel (Pinggy: zero download, ~2-3s, verified live HTTPS)
+            let result = match mgr.try_pinggy(&app_bg, local_port, my_gen).await {
+                Ok(url) => Ok((url, "pinggy".to_string())),
+                Err(e) if e == "Cancelled" => Err("Cancelled".to_string()),
+                Err(pinggy_err) => {
+                    let _ = app_bg.emit(
+                        "deskline-log",
+                        json!({ "level": "warn", "message": format!("Instant SSH tunnel unavailable ({pinggy_err}). Trying Cloudflare Quick Tunnel...") }),
+                    );
+                    mgr.try_cloudflare(&app_bg, local_port, my_gen)
+                        .await
+                        .map(|url| (url, "cloudflare".to_string()))
+                }
+            };
+
+            if mgr.generation.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+
+            match result {
+                Ok((url, prov)) => {
+                    if let Ok(mut g) = mgr.public_url.lock() {
+                        *g = Some(url.clone());
+                    }
+                    if let Ok(mut p) = mgr.provider.lock() {
+                        *p = Some(prov.clone());
+                    }
+                    let note = if prov == "pinggy" {
+                        "Public HTTPS link verified live (Pinggy free session: 60 min, click Start & Go Online again anytime)."
+                    } else {
+                        "Public HTTPS link verified live (Cloudflare Quick Tunnel)."
+                    };
+                    let _ = app_bg.emit(
+                        "deskline-tunnel",
+                        json!({ "status": "online", "public_url": url, "provider": prov }),
+                    );
+                    let _ = app_bg.emit(
+                        "deskline-log",
+                        json!({ "level": "ok", "message": format!("{note} URL: {url}") }),
+                    );
+                }
+                Err(err) if err == "Cancelled" => {}
+                Err(err) => {
+                    mgr.kill_child_only();
+                    let _ = app_bg.emit(
+                        "deskline-tunnel",
+                        json!({ "status": "stopped", "public_url": null, "provider": null }),
+                    );
+                    let _ = app_bg.emit(
+                        "deskline-log",
+                        json!({ "level": "error", "message": format!("Could not open a verified public HTTPS link: {err}") }),
+                    );
+                }
+            }
+        });
 
         Ok(())
     }

@@ -6,9 +6,10 @@ Standalone native desktop app that gives cloud coding agents (Z.ai / GLM, Manus,
 
 1. Launch **Deskline Host**.
 2. Pick the folder the AI can use (and choose a safety mode: **Auto-approve reads**, **Ask every action**, or **Full access**).
-3. Click **Start Bridge**.
-   - Works locally at `http://127.0.0.1:47831` immediately.
-   - Click **Go Online (Cloud Link)** to open a free temporary HTTPS link via Cloudflare Quick Tunnel (auto-downloaded once, ~53 MB, no account needed) so cloud AIs on the internet can reach your laptop.
+3. Click **Start & Go Online (1 Click)**.
+   - Starts the built-in local server at `http://127.0.0.1:47831`.
+   - Opens a verified public HTTPS link (instant SSH tunnel via Pinggy with zero download, ~2-3s, automatic fallback to Cloudflare Quick Tunnel if needed) and verifies `/health` returns `200 OK` JSON before unlocking **Copy**.
+   - Use **Local Only** if you only need tools running directly on your own laptop.
 4. Click **Copy** and paste the generated prompt / MCP config into your AI. Click **Stop** anytime to shut everything down immediately.
 
 ## Built-in Endpoints

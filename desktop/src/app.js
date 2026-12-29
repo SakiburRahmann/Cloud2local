@@ -8,8 +8,8 @@ const workspaceInput = document.getElementById('workspace-root');
 const browseBtn = document.getElementById('browse-btn');
 const permissionSelect = document.getElementById('permission-mode');
 const fullAccessInput = document.getElementById('full-access');
-const startBtn = document.getElementById('start-btn');
-const onlineBtn = document.getElementById('online-btn');
+const startOnlineBtn = document.getElementById('start-online-btn');
+const startLocalBtn = document.getElementById('start-local-btn');
 const stopBtn = document.getElementById('stop-btn');
 const tunnelHint = document.getElementById('tunnel-hint');
 
@@ -17,6 +17,7 @@ const approvalsPanel = document.getElementById('approvals-panel');
 const approvalsList = document.getElementById('approvals-list');
 
 const connectPanel = document.getElementById('connect-panel');
+const localWarning = document.getElementById('local-warning');
 const activeUrlEl = document.getElementById('active-url');
 const rotateTokenBtn = document.getElementById('rotate-token-btn');
 const copySnippetBtn = document.getElementById('copy-snippet-btn');
@@ -43,7 +44,8 @@ const state = {
   running: false,
   localUrl: '',
   publicUrl: null,
-  tunnelState: 'stopped', // 'stopped' | 'downloading' | 'starting' | 'online'
+  tunnelProvider: null,
+  tunnelState: 'stopped', // 'stopped' | 'downloading' | 'starting' | 'verifying' | 'online'
   agentToken: '',
   activeTab: 'prompt',
   approvals: new Map(),
@@ -56,6 +58,18 @@ function appendLog(line) {
   logOutput.scrollTop = logOutput.scrollHeight;
 }
 
+function isTunnelBusy() {
+  return (
+    state.tunnelState === 'downloading' ||
+    state.tunnelState === 'starting' ||
+    state.tunnelState === 'verifying'
+  );
+}
+
+function isPublicOnline() {
+  return state.tunnelState === 'online' && Boolean(state.publicUrl);
+}
+
 function getEffectiveUrl() {
   return state.publicUrl || state.localUrl || 'http://127.0.0.1:47831';
 }
@@ -63,6 +77,7 @@ function getEffectiveUrl() {
 function buildSnippet() {
   const url = getEffectiveUrl();
   const tok = state.agentToken || '<token>';
+  const isLocal = !state.publicUrl;
 
   if (state.activeTab === 'mcp') {
     return JSON.stringify(
@@ -81,28 +96,43 @@ function buildSnippet() {
   }
 
   if (state.activeTab === 'curl') {
-    return `# Test connection from anywhere:
-curl -sS -X POST "${url}/api/call" \\
-  -H "Authorization: Bearer ${tok}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"tool":"system_info","args":{}}'
+    return `export DESKLINE_URL="${url}"
+export DESKLINE_AGENT_TOKEN="${tok}"
 
-# Or run a shell command:
-curl -sS -X POST "${url}/api/call" \\
-  -H "Authorization: Bearer ${tok}" \\
+# 1. Reachability check
+curl -fsSL "$DESKLINE_URL/health"
+
+# 2. Run system_info on the laptop via Deskline
+curl -sS -X POST "$DESKLINE_URL/api/call" \\
+  -H "Authorization: Bearer $DESKLINE_AGENT_TOKEN" \\
   -H "Content-Type: application/json" \\
-  -d '{"tool":"list_dir","args":{"path":"."}}'`;
+  -d '{"tool":"system_info","args":{}}'`;
   }
 
-  return `You have direct access to my local computer through Deskline (running directly on my laptop).
-Do NOT edit files or run project commands in your cloud sandbox — execute them on my computer via this endpoint:
+  return `You can operate on my laptop through my Deskline HTTPS bridge (your own shell runs in a cloud sandbox, NOT on my laptop, so always send file/shell operations to the Deskline URL below).${
+    isLocal
+      ? '\n\nNOTE: This is a localhost URL and only works if your shell runs directly on my laptop.'
+      : ''
+  }
 
-Endpoint: POST ${url}/api/call
-Authorization: Bearer ${tok}
+export DESKLINE_URL="${url}"
+export DESKLINE_AGENT_TOKEN="${tok}"
+
+Step 1 — Verify reachability first (if this fails, STOP and tell me immediately):
+curl -fsSL -m 15 "$DESKLINE_URL/health"
+
+Step 2 — Optional helper script:
+curl -fsSL -m 15 "$DESKLINE_URL/desk" -o /tmp/desk && chmod +x /tmp/desk
+/tmp/desk info
+/tmp/desk ls .
+
+Or call the API directly:
+POST $DESKLINE_URL/api/call
+Authorization: Bearer $DESKLINE_AGENT_TOKEN
 Content-Type: application/json
 Body: { "tool": "<tool_name>", "args": { ... } }
 
-Useful tools:
+Available tools:
 - system_info / list_dir / search_files / read_file
 - write_file / edit_file / move_file / delete_file
 - shell_exec ({ "command": "..." })
@@ -110,69 +140,94 @@ Useful tools:
 - git_status / git_diff / process_list / process_kill
 - clipboard_read / clipboard_write / open_app / screenshot
 
-Quick helper (if you have bash + python3):
-curl -fsSL "${url}/desk" -o /tmp/desk && chmod +x /tmp/desk
-export DESKLINE_URL="${url}"
-export DESKLINE_AGENT_TOKEN="${tok}"
-/tmp/desk ls .
-
-Always inspect the workspace first with list_dir or system_info before editing.`;
+Always run Step 1 first, inspect the workspace with list_dir or system_info before editing, and report exact errors if unreachable.`;
 }
 
 function render() {
-  startBtn.disabled = state.running;
-  stopBtn.disabled = !state.running;
-  onlineBtn.disabled =
-    !state.running ||
-    state.tunnelState === 'downloading' ||
-    state.tunnelState === 'starting';
+  const busy = isTunnelBusy();
+  const online = isPublicOnline();
 
-  if (state.tunnelState === 'online') {
-    onlineBtn.textContent = 'Close Cloud Link';
-    onlineBtn.className = 'btn secondary';
-  } else if (state.tunnelState === 'downloading') {
-    onlineBtn.textContent = 'Downloading...';
-    onlineBtn.className = 'btn success';
-  } else if (state.tunnelState === 'starting') {
-    onlineBtn.textContent = 'Opening Link...';
-    onlineBtn.className = 'btn success';
+  startOnlineBtn.disabled = busy || online;
+  startLocalBtn.disabled = state.running || busy;
+  stopBtn.disabled = !state.running && !busy;
+
+  if (busy) {
+    startOnlineBtn.textContent =
+      state.tunnelState === 'downloading'
+        ? 'Downloading tunnel...'
+        : state.tunnelState === 'verifying'
+          ? 'Verifying public link...'
+          : 'Opening Cloud Link...';
+  } else if (online) {
+    startOnlineBtn.textContent = 'Online ✓';
+  } else if (state.running) {
+    startOnlineBtn.textContent = 'Go Online (Cloud Link)';
   } else {
-    onlineBtn.textContent = 'Go Online (Cloud Link)';
-    onlineBtn.className = 'btn success';
+    startOnlineBtn.textContent = 'Start & Go Online (1 Click)';
   }
 
-  if (!state.running) {
+  if (!state.running && !busy) {
     statusLabel.textContent = 'Stopped';
     statusLabel.className = 'status stopped';
     tunnelHint.innerHTML =
-      'Click <strong>Start Bridge</strong> to run locally. Click <strong>Go Online (Cloud Link)</strong> when you want a cloud AI (Z.ai, Manus, Devin, Claude) on the internet to reach this laptop.';
-  } else if (state.tunnelState === 'online' && state.publicUrl) {
+      'Click <strong>Start &amp; Go Online</strong> for cloud AIs (Z.ai, Manus, Devin, Claude web). Use <strong>Local Only</strong> only for tools running directly on this laptop.';
+  } else if (online) {
     statusLabel.textContent = 'Online for Cloud AIs';
     statusLabel.className = 'status online';
+    const expNote =
+      state.tunnelProvider === 'pinggy'
+        ? ' (free Pinggy tunnel — ~60 min per link; click Stop & restart anytime)'
+        : '';
     tunnelHint.innerHTML =
-      'Your laptop is reachable at the public HTTPS link below. Paste the prompt into any cloud AI. Click <strong>Stop</strong> anytime to cut access immediately.';
+      `Public HTTPS link <strong>verified live</strong>${expNote}. Click <strong>Copy Cloud AI Prompt</strong> below and paste it into Z.ai / Manus / Devin / Claude.`;
   } else if (state.tunnelState === 'downloading') {
     statusLabel.textContent = 'Downloading tunnel...';
     statusLabel.className = 'status busy';
     tunnelHint.textContent =
       'One-time download of Cloudflare Quick Tunnel (~53 MB, free, no account needed).';
-  } else if (state.tunnelState === 'starting') {
-    statusLabel.textContent = 'Opening public link...';
+  } else if (state.tunnelState === 'verifying') {
+    statusLabel.textContent = 'Verifying link...';
     statusLabel.className = 'status busy';
-    tunnelHint.textContent = 'Requesting a temporary HTTPS link from Cloudflare...';
+    tunnelHint.textContent =
+      'Cloudflare created the HTTPS link. Waiting a few seconds for DNS so it is ready to paste...';
+  } else if (state.tunnelState === 'starting') {
+    statusLabel.textContent = 'Opening link...';
+    statusLabel.className = 'status busy';
+    tunnelHint.textContent = 'Requesting a free HTTPS link from Cloudflare...';
   } else {
     statusLabel.textContent = 'Running locally';
     statusLabel.className = 'status local';
     tunnelHint.innerHTML =
-      'Ready on this PC only. Click <strong>Go Online (Cloud Link)</strong> to get an HTTPS link for cloud AIs on the internet.';
+      'Running on this laptop only (<code>127.0.0.1</code>). Click <strong>Go Online (Cloud Link)</strong> if you want to connect a cloud AI on the internet.';
   }
 
+  // Only reveal the prompt box once running, and warn clearly if local-only or still opening
   if (state.running) {
     connectPanel.classList.remove('hidden');
-    activeUrlEl.textContent = getEffectiveUrl();
-    snippetOutput.textContent = buildSnippet();
+    activeUrlEl.textContent = busy ? 'Creating public HTTPS link...' : getEffectiveUrl();
+    snippetOutput.textContent = busy
+      ? 'Please wait a few seconds for your public https://...trycloudflare.com link to be ready...'
+      : buildSnippet();
+
+    copySnippetBtn.disabled = busy;
+    if (busy) {
+      copySnippetBtn.textContent = 'Wait...';
+    } else if (online) {
+      copySnippetBtn.textContent =
+        state.activeTab === 'prompt' ? 'Copy Cloud AI Prompt' : 'Copy';
+    } else {
+      copySnippetBtn.textContent =
+        state.activeTab === 'prompt' ? 'Copy Local Prompt' : 'Copy';
+    }
+
+    if (!busy && !online) {
+      localWarning.classList.remove('hidden');
+    } else {
+      localWarning.classList.add('hidden');
+    }
   } else {
     connectPanel.classList.add('hidden');
+    localWarning.classList.add('hidden');
   }
 
   // Approvals
@@ -235,14 +290,18 @@ function currentConfig() {
   };
 }
 
-async function syncConfigIfRunning() {
-  const cfg = currentConfig();
+function savePreferences(cfg) {
   try {
     window.localStorage.setItem(STORAGE_WORKSPACE, cfg.workspace_root);
     window.localStorage.setItem(STORAGE_MODE, cfg.permission_mode);
   } catch {
     // ignore
   }
+}
+
+async function syncConfigIfRunning() {
+  const cfg = currentConfig();
+  savePreferences(cfg);
   if (state.running && invoke) {
     await invoke('update_standalone_config', { config: cfg }).catch(() => {});
   }
@@ -267,7 +326,6 @@ async function init() {
     workspaceInput.value = await invoke('default_workspace').catch(() => '.');
   }
 
-  // Restore live status if already running
   try {
     const st = await invoke('standalone_status');
     state.running = Boolean(st.running);
@@ -277,6 +335,7 @@ async function init() {
     if (tst.active && tst.public_url) {
       state.tunnelState = 'online';
       state.publicUrl = tst.public_url;
+      state.tunnelProvider = tst.provider || null;
     }
   } catch {
     // ignore
@@ -297,6 +356,7 @@ async function init() {
     const st = event.payload?.status || 'stopped';
     state.tunnelState = st;
     state.publicUrl = event.payload?.public_url || null;
+    state.tunnelProvider = event.payload?.provider || null;
     render();
   });
 
@@ -334,40 +394,36 @@ async function init() {
   permissionSelect.addEventListener('change', syncConfigIfRunning);
   fullAccessInput.addEventListener('change', syncConfigIfRunning);
 
-  startBtn.addEventListener('click', async () => {
+  // ONE-CLICK: start bridge + open Cloudflare public HTTPS link + verify reachability
+  startOnlineBtn.addEventListener('click', async () => {
     try {
       const cfg = currentConfig();
+      savePreferences(cfg);
+      state.tunnelState = 'starting';
+      render();
+      const st = await invoke('start_online', { config: cfg });
+      state.running = true;
+      state.localUrl = st.local_url;
+      state.agentToken = st.agent_token;
+      render();
+    } catch (err) {
+      state.tunnelState = 'stopped';
+      appendLog(`Error starting online bridge: ${err}`);
+      render();
+    }
+  });
+
+  startLocalBtn.addEventListener('click', async () => {
+    try {
+      const cfg = currentConfig();
+      savePreferences(cfg);
       const st = await invoke('start_standalone', { config: cfg });
       state.running = true;
       state.localUrl = st.local_url;
       state.agentToken = st.agent_token;
-      try {
-        window.localStorage.setItem(STORAGE_WORKSPACE, cfg.workspace_root);
-        window.localStorage.setItem(STORAGE_MODE, cfg.permission_mode);
-      } catch {
-        // ignore
-      }
       render();
     } catch (err) {
-      appendLog(`Error starting bridge: ${err}`);
-    }
-  });
-
-  onlineBtn.addEventListener('click', async () => {
-    try {
-      if (state.tunnelState === 'online') {
-        await invoke('stop_tunnel');
-        state.tunnelState = 'stopped';
-        state.publicUrl = null;
-        appendLog('Closed public cloud link.');
-        render();
-      } else {
-        await invoke('start_tunnel');
-      }
-    } catch (err) {
-      state.tunnelState = 'stopped';
-      appendLog(`Cloud link error: ${err}`);
-      render();
+      appendLog(`Error starting local bridge: ${err}`);
     }
   });
 
@@ -376,6 +432,7 @@ async function init() {
     state.running = false;
     state.tunnelState = 'stopped';
     state.publicUrl = null;
+    state.tunnelProvider = null;
     state.approvals.clear();
     render();
   });
@@ -387,11 +444,12 @@ async function init() {
   });
 
   copySnippetBtn.addEventListener('click', async () => {
+    if (isTunnelBusy()) return;
     try {
       await navigator.clipboard.writeText(snippetOutput.textContent || '');
       const old = copySnippetBtn.textContent;
       copySnippetBtn.textContent = 'Copied!';
-      setTimeout(() => (copySnippetBtn.textContent = old), 1500);
+      setTimeout(() => render(), 1500);
     } catch {
       appendLog('Select the text in the box and press Ctrl+C to copy.');
     }
