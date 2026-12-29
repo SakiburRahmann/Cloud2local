@@ -1,0 +1,6 @@
+{
+  "name": "Deskline",
+  "description": "Zero-API-key bridge connecting cloud coding agents directly to your local computer's files and terminal with live approval controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

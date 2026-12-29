@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Deskline Host</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <h1>Deskline Host</h1>
+        <span id="status-label" class="status idle">Disconnected</span>
+      </header>
+
+      <section class="panel">
+        <div class="grid">
+          <label class="field">
+            <span>Relay URL</span>
+            <input id="relay-url" type="url" placeholder="https://your-deskline-app.run.app" />
+          </label>
+          <label class="field">
+            <span>Session ID</span>
+            <input id="session-id" type="text" placeholder="Session ID from console" />
+          </label>
+          <label class="field full">
+            <span>Host Token</span>
+            <input id="host-token" type="password" placeholder="Private host token" />
+          </label>
+          <label class="field full">
+            <span>Workspace Directory</span>
+            <div class="row">
+              <input id="workspace-root" type="text" placeholder="/Users/you/projects" />
+              <button id="browse-btn" type="button" class="btn secondary">Browse</button>
+            </div>
+          </label>
+        </div>
+
+        <label class="checkbox">
+          <input id="full-access" type="checkbox" />
+          <span>Enable Full Computer Access (allow paths outside the selected workspace)</span>
+        </label>
+
+        <div class="actions">
+          <button id="connect-btn" type="button" class="btn primary">Connect Host</button>
+          <button id="disconnect-btn" type="button" class="btn danger" disabled>Disconnect</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Activity Log</h2>
+        <pre id="log-output" class="log">Ready to connect.</pre>
+      </section>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>

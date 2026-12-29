@@ -1,0 +1,14 @@
+{
+  "name": "deskline-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Native Tauri v2 desktop host giving cloud coding agents full local computer capabilities.",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0"
+  }
+}
