@@ -29,7 +29,12 @@ const DEFAULT_BLOCKED_PATTERNS = [
 
 const HOST_HEARTBEAT_TTL_MS = 20_000;
 const MAX_CALLS_PER_SESSION = 150;
+const MAX_FULL_PAYLOAD_CALLS = 25; // Keep full multi-MB args/results only for recent finished calls
 const MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MB for large files & patches
+const CHUNK_CHARS = 300_000; // Worst-case 900 KB UTF-8 per DO SQLite value (hard limit is 2 MB)
+const STORAGE_PUT_BATCH = 24;
+const INLINE_CALL_MAX_CHARS = 300_000;
+const TERMINAL_STATUSES = new Set(['completed', 'error', 'denied', 'blocked']);
 
 const TOOL_SPECS = [
   {
@@ -386,21 +391,40 @@ req = urllib.request.Request(
     headers=headers,
     method="POST",
 )
-try:
-    with urllib.request.urlopen(req, timeout=60) as res:
-        payload = json.loads(res.read().decode("utf-8"))
-except urllib.error.HTTPError as err:
-    payload = json.loads(err.read().decode("utf-8"))
+def _req_json(request, timeout, retries=4):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as res:
+                raw = res.read().decode("utf-8", errors="replace")
+                return res.status, json.loads(raw)
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", errors="replace")
+            if err.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
+                time.sleep(min(2 ** attempt, 8))
+                last_err = f"HTTP {err.code}: {raw[:300]}"
+                continue
+            try:
+                return err.code, json.loads(raw)
+            except Exception:
+                return err.code, {"ok": False, "error": f"HTTP {err.code}", "body": raw[:500]}
+        except Exception as err:
+            last_err = str(err)
+            if attempt + 1 < retries:
+                time.sleep(min(2 ** attempt, 8))
+                continue
+    return 0, {"ok": False, "error": last_err or "Request failed"}
 
-# Auto-poll for long-running commands (>45s) up to 10 minutes
+status_code, payload = _req_json(req, timeout=60, retries=3)
+
+# Auto-poll for long-running commands (>40s) up to 10 minutes
 if payload.get("timeout") and payload.get("call", {}).get("id"):
     call_id = payload["call"]["id"]
     deadline = time.time() + 600
     while time.time() < deadline:
         time.sleep(2)
         poll_req = urllib.request.Request(f"{url}/api/relay/{sid}/calls/{call_id}", headers=headers, method="GET")
-        with urllib.request.urlopen(poll_req, timeout=30) as pres:
-            pbody = json.loads(pres.read().decode("utf-8"))
+        pcode, pbody = _req_json(poll_req, timeout=30, retries=4)
         st = pbody.get("call", {}).get("status")
         if st in ("completed", "error", "denied", "blocked"):
             payload = {"ok": st == "completed", "call": pbody["call"], "polled": True}
@@ -442,24 +466,277 @@ Tools:     21 (shell, PTY, files, git, processes, clipboard, screenshot)</pre>
 </html>`;
 }
 
+
+function splitUtf16Safe(str, maxChars = CHUNK_CHARS) {
+  const parts = [];
+  let offset = 0;
+  while (offset < str.length) {
+    let end = Math.min(offset + maxChars, str.length);
+    if (end < str.length) {
+      const code = str.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1; // avoid splitting surrogate pair
+    }
+    if (end <= offset) end = Math.min(offset + 2, str.length);
+    parts.push(str.slice(offset, end));
+    offset = end;
+  }
+  return parts;
+}
+
+function summarizeCall(call) {
+  return {
+    id: call.id,
+    tool: call.tool,
+    source: call.source,
+    status: call.status,
+    createdAt: call.createdAt,
+    updatedAt: call.updatedAt,
+    ...(call.startedAt !== undefined ? { startedAt: call.startedAt } : {}),
+    ...(call.completedAt !== undefined ? { completedAt: call.completedAt } : {}),
+    ...(call.durationMs !== undefined ? { durationMs: call.durationMs } : {}),
+    ...(call.reason !== undefined ? { reason: call.reason } : {}),
+    trimmed: Boolean(call.trimmed),
+  };
+}
+
+function trimCallRecord(call) {
+  return {
+    ...summarizeCall(call),
+    args: {},
+    result: call.result && typeof call.result === 'object' && call.result.error
+      ? { error: String(call.result.error).slice(0, 500), trimmed: true }
+      : { trimmed: true, message: 'Payload pruned to keep relay storage lightweight.' },
+    trimmed: true,
+  };
+}
+
 export class RelaySessionDO {
   constructor(state) {
     this.state = state;
-    this.session = null;
+    this.session = null;       // Tiny metadata ONLY (never stores calls array)
+    this.callOrder = [];       // Newest-first array of call IDs (max MAX_CALLS_PER_SESSION)
+    this.callMeta = new Map(); // id -> lightweight summary (no args/result blobs)
+    this.callParts = new Map(); // id -> number of chunk keys (0 if inline)
     this.loaded = false;
-    this.waiters = new Map(); // callId -> Set<resolve>
+    this.waiters = new Map();  // callId -> Set<resolve>
+  }
+
+  callKey(id) {
+    return `call:${id}`;
+  }
+
+  partKey(id, index) {
+    return `call:${id}:p${index}`;
+  }
+
+  async putBatched(entries) {
+    const keys = Object.keys(entries);
+    for (let i = 0; i < keys.length; i += STORAGE_PUT_BATCH) {
+      const batch = {};
+      const slice = keys.slice(i, i + STORAGE_PUT_BATCH);
+      for (const k of slice) batch[k] = entries[k];
+      await this.state.storage.put(batch);
+    }
+  }
+
+  async deleteParts(id, count) {
+    if (!count || count <= 0) return;
+    const keys = [];
+    for (let i = 0; i < count; i++) keys.push(this.partKey(id, i));
+    for (let i = 0; i < keys.length; i += STORAGE_PUT_BATCH) {
+      await this.state.storage.delete(keys.slice(i, i + STORAGE_PUT_BATCH));
+    }
   }
 
   async ensureLoaded() {
     if (this.loaded) return;
-    this.session = (await this.state.storage.get('session')) || null;
+    const storedSession = (await this.state.storage.get('session')) || null;
+    if (!storedSession) {
+      this.session = null;
+      this.callOrder = [];
+      this.callMeta.clear();
+      this.callParts.clear();
+      this.loaded = true;
+      return;
+    }
+
+    // Seamless one-time migration from legacy v2.0 single-key session.calls format
+    if (Array.isArray(storedSession.calls)) {
+      const legacyCalls = storedSession.calls.slice(0, MAX_CALLS_PER_SESSION);
+      delete storedSession.calls;
+      this.session = storedSession;
+      this.callOrder = [];
+      this.callMeta.clear();
+      this.callParts.clear();
+
+      for (let i = 0; i < legacyCalls.length; i++) {
+        const c = legacyCalls[i];
+        if (!c || !c.id) continue;
+        // Trim older finished calls during migration to stay lightweight
+        const toSave =
+          i >= MAX_FULL_PAYLOAD_CALLS && TERMINAL_STATUSES.has(c.status) ? trimCallRecord(c) : c;
+        this.callOrder.push(toSave.id);
+        await this.writeCall(toSave);
+      }
+      await this.saveSessionMeta();
+      await this.saveCallIndex();
+      this.loaded = true;
+      return;
+    }
+
+    this.session = storedSession;
+    const idx = (await this.state.storage.get('call_index')) || [];
+    this.callOrder = [];
+    this.callMeta.clear();
+    this.callParts.clear();
+    for (const entry of idx) {
+      if (!entry || !entry.id) continue;
+      this.callOrder.push(entry.id);
+      this.callMeta.set(entry.id, summarizeCall(entry));
+      this.callParts.set(entry.id, Number(entry.parts || 0));
+    }
     this.loaded = true;
   }
 
-  async save() {
+  async saveSessionMeta() {
     if (this.session) {
       await this.state.storage.put('session', this.session);
     }
+  }
+
+  async saveCallIndex() {
+    const idx = [];
+    for (const id of this.callOrder) {
+      const meta = this.callMeta.get(id);
+      if (!meta) continue;
+      idx.push({
+        ...meta,
+        parts: this.callParts.get(id) || 0,
+      });
+    }
+    await this.state.storage.put('call_index', idx);
+  }
+
+  async writeCall(call) {
+    const oldParts = this.callParts.get(call.id) || 0;
+    const serialized = JSON.stringify(call);
+    let newParts = 0;
+
+    if (serialized.length <= INLINE_CALL_MAX_CHARS) {
+      await this.state.storage.put(this.callKey(call.id), call);
+      if (oldParts > 0) await this.deleteParts(call.id, oldParts);
+    } else {
+      const chunks = splitUtf16Safe(serialized, CHUNK_CHARS);
+      newParts = chunks.length;
+      const entries = {};
+      for (let i = 0; i < chunks.length; i++) {
+        entries[this.partKey(call.id, i)] = chunks[i];
+      }
+      entries[this.callKey(call.id)] = {
+        ...summarizeCall(call),
+        _chunked: true,
+        parts: newParts,
+        byteChars: serialized.length,
+      };
+      await this.putBatched(entries);
+      if (oldParts > newParts) {
+        const extra = [];
+        for (let i = newParts; i < oldParts; i++) extra.push(this.partKey(call.id, i));
+        await this.state.storage.delete(extra);
+      }
+    }
+
+    this.callMeta.set(call.id, summarizeCall(call));
+    this.callParts.set(call.id, newParts);
+  }
+
+  async readCall(id) {
+    const rec = await this.state.storage.get(this.callKey(id));
+    if (!rec) return null;
+    if (!rec._chunked) return rec;
+    const keys = [];
+    for (let i = 0; i < rec.parts; i++) keys.push(this.partKey(id, i));
+    let combined = '';
+    for (let i = 0; i < keys.length; i += STORAGE_PUT_BATCH) {
+      const slice = keys.slice(i, i + STORAGE_PUT_BATCH);
+      const map = await this.state.storage.get(slice);
+      for (const k of slice) {
+        const chunk = map.get(k);
+        if (typeof chunk !== 'string') {
+          return {
+            ...summarizeCall(rec),
+            status: TERMINAL_STATUSES.has(rec.status) ? rec.status : 'error',
+            result: { error: 'Stored call chunk missing; payload was pruned or incomplete.' },
+          };
+        }
+        combined += chunk;
+      }
+    }
+    try {
+      return JSON.parse(combined);
+    } catch {
+      return {
+        ...summarizeCall(rec),
+        result: { error: 'Corrupted stored call payload.' },
+      };
+    }
+  }
+
+  async deleteCallById(id) {
+    const parts = this.callParts.get(id) || 0;
+    const keys = [this.callKey(id)];
+    for (let i = 0; i < parts; i++) keys.push(this.partKey(id, i));
+    for (let i = 0; i < keys.length; i += STORAGE_PUT_BATCH) {
+      await this.state.storage.delete(keys.slice(i, i + STORAGE_PUT_BATCH));
+    }
+    this.callMeta.delete(id);
+    this.callParts.delete(id);
+  }
+
+  async pruneCalls() {
+    let changed = false;
+
+    // 1. Trim payloads on older completed calls so SQLite stays tiny across hours of work
+    let finishedSeen = 0;
+    for (const id of this.callOrder) {
+      const meta = this.callMeta.get(id);
+      if (!meta || !TERMINAL_STATUSES.has(meta.status)) continue;
+      finishedSeen += 1;
+      if (finishedSeen > MAX_FULL_PAYLOAD_CALLS && !meta.trimmed) {
+        const full = await this.readCall(id);
+        if (full && !full.trimmed) {
+          await this.writeCall(trimCallRecord(full));
+          changed = true;
+        }
+      }
+    }
+
+    // 2. Evict oldest finished calls when exceeding MAX_CALLS_PER_SESSION
+    if (this.callOrder.length > MAX_CALLS_PER_SESSION) {
+      for (let i = this.callOrder.length - 1; i >= 0 && this.callOrder.length > MAX_CALLS_PER_SESSION; i--) {
+        const id = this.callOrder[i];
+        const meta = this.callMeta.get(id);
+        if (!meta || TERMINAL_STATUSES.has(meta.status)) {
+          this.callOrder.splice(i, 1);
+          await this.deleteCallById(id);
+          changed = true;
+        }
+      }
+    }
+
+    return changed;
+  }
+
+  async getPendingApprovals() {
+    const list = [];
+    for (const id of this.callOrder) {
+      const meta = this.callMeta.get(id);
+      if (meta && meta.status === 'pending_approval') {
+        const full = await this.readCall(id);
+        if (full) list.push(full);
+      }
+    }
+    return list;
   }
 
   auth(req) {
@@ -475,9 +752,9 @@ export class RelaySessionDO {
     return Date.now() - this.session.host.lastHeartbeatAt <= HOST_HEARTBEAT_TTL_MS;
   }
 
-  snapshot(role) {
+  async snapshot(role) {
     const s = this.session;
-    const pendingApprovals = s.calls.filter((c) => c.status === 'pending_approval');
+    const pendingApprovals = await this.getPendingApprovals();
     return {
       id: s.id,
       name: s.name,
@@ -502,7 +779,11 @@ export class RelaySessionDO {
     for (const resolve of set) resolve({ ...call });
   }
 
-  waitForCall(callId, timeoutMs = 45_000) {
+  async waitForCall(callId, timeoutMs = 40_000) {
+    const meta = this.callMeta.get(callId);
+    if (meta && TERMINAL_STATUSES.has(meta.status)) {
+      return await this.readCall(callId);
+    }
     return new Promise((resolve) => {
       let set = this.waiters.get(callId);
       if (!set) {
@@ -523,6 +804,22 @@ export class RelaySessionDO {
   }
 
   async fetch(req) {
+    try {
+      return await this.handleFetch(req);
+    } catch (err) {
+      console.error('RelaySessionDO error:', err?.stack || err);
+      return jsonResp(
+        {
+          ok: false,
+          error: err?.message ? `Relay error: ${err.message}` : 'Internal relay error.',
+          code: 'RELAY_DO_ERROR',
+        },
+        500
+      );
+    }
+  }
+
+  async handleFetch(req) {
     const url = new URL(req.url);
     const parts = url.pathname.split('/').filter(Boolean); // ['api','relay',id,action?]
     const action = parts[3] || '';
@@ -552,12 +849,15 @@ export class RelaySessionDO {
         createdAt: now,
         updatedAt: now,
         host: null,
-        calls: [],
       };
-      await this.save();
+      this.callOrder = [];
+      this.callMeta.clear();
+      this.callParts.clear();
+      await this.saveSessionMeta();
+      await this.saveCallIndex();
       return jsonResp(
         {
-          session: this.snapshot('host'),
+          session: await this.snapshot('host'),
           hostToken: this.session.hostToken,
           agentToken: this.session.agentToken,
         },
@@ -579,7 +879,7 @@ export class RelaySessionDO {
 
     // GET /api/relay/:id
     if (action === '' && method === 'GET') {
-      return jsonResp({ session: this.snapshot(role) });
+      return jsonResp({ session: await this.snapshot(role) });
     }
 
     // PATCH /api/relay/:id (host only)
@@ -596,30 +896,38 @@ export class RelaySessionDO {
       if (patch.rotateAgentToken === true) {
         this.session.agentToken = makeRandomB64(24);
       }
+      let indexDirty = false;
       if (patch.revoked === true) {
         this.session.revoked = true;
         const now = Date.now();
-        for (const c of this.session.calls) {
-          if (c.status === 'pending_approval' || c.status === 'queued' || c.status === 'running') {
-            c.status = 'denied';
-            c.reason = 'Session revoked by host.';
-            c.updatedAt = now;
-            c.completedAt = now;
-            c.result = { error: c.reason };
-            this.notifyCallDone(c);
+        for (const id of this.callOrder) {
+          const meta = this.callMeta.get(id);
+          if (meta && (meta.status === 'pending_approval' || meta.status === 'queued' || meta.status === 'running')) {
+            const c = await this.readCall(id);
+            if (c) {
+              c.status = 'denied';
+              c.reason = 'Session revoked by host.';
+              c.updatedAt = now;
+              c.completedAt = now;
+              c.result = { error: c.reason };
+              await this.writeCall(c);
+              this.notifyCallDone(c);
+              indexDirty = true;
+            }
           }
         }
       }
       this.session.updatedAt = Date.now();
-      await this.save();
-      return jsonResp({ session: this.snapshot('host') });
+      await this.saveSessionMeta();
+      if (indexDirty) await this.saveCallIndex();
+      return jsonResp({ session: await this.snapshot('host') });
     }
 
     if (this.session.revoked && action !== 'heartbeat' && action !== 'poll' && action !== 'result' && action !== 'mcp') {
       return jsonResp({ error: 'Session has been revoked.' }, 410);
     }
 
-    // POST /api/relay/:id/heartbeat (host only)
+    // POST /api/relay/:id/heartbeat (host only) — writes ONLY tiny session metadata
     if (action === 'heartbeat' && method === 'POST') {
       if (role !== 'host') return jsonResp({ error: 'Host authorization required.' }, 403);
       if (this.session.revoked) return jsonResp({ error: 'Session has been revoked.' }, 410);
@@ -637,8 +945,8 @@ export class RelaySessionDO {
         gitBranch: body.gitBranch ? String(body.gitBranch).slice(0, 80) : undefined,
       };
       this.session.updatedAt = now;
-      await this.save();
-      const pendingApprovals = this.session.calls.filter((c) => c.status === 'pending_approval');
+      await this.saveSessionMeta();
+      const pendingApprovals = await this.getPendingApprovals();
       return jsonResp({ ok: true, host: this.session.host, pendingApprovals });
     }
 
@@ -648,20 +956,26 @@ export class RelaySessionDO {
       if (this.session.revoked) return jsonResp({ error: 'Session has been revoked.' }, 410);
       const now = Date.now();
       const claimed = [];
-      for (let i = this.session.calls.length - 1; i >= 0 && claimed.length < 5; i--) {
-        const c = this.session.calls[i];
-        if (c.status === 'queued') {
-          c.status = 'running';
-          c.startedAt = now;
-          c.updatedAt = now;
-          claimed.push({ ...c });
+      for (let i = this.callOrder.length - 1; i >= 0 && claimed.length < 5; i--) {
+        const id = this.callOrder[i];
+        const meta = this.callMeta.get(id);
+        if (meta && meta.status === 'queued') {
+          const c = await this.readCall(id);
+          if (c && c.status === 'queued') {
+            c.status = 'running';
+            c.startedAt = now;
+            c.updatedAt = now;
+            await this.writeCall(c);
+            claimed.push({ ...c });
+          }
         }
       }
-      const pendingApprovals = this.session.calls.filter((c) => c.status === 'pending_approval');
       if (claimed.length > 0) {
         this.session.updatedAt = now;
-        await this.save();
+        await this.saveSessionMeta();
+        await this.saveCallIndex();
       }
+      const pendingApprovals = await this.getPendingApprovals();
       return jsonResp({ calls: claimed, pendingApprovals });
     }
 
@@ -670,7 +984,9 @@ export class RelaySessionDO {
       if (role !== 'host') return jsonResp({ error: 'Host authorization required.' }, 403);
       if (this.session.revoked) return jsonResp({ error: 'Session has been revoked.' }, 410);
       const body = await req.json().catch(() => ({}));
-      const call = this.session.calls.find((c) => c.id === body.callId);
+      const callId = typeof body.callId === 'string' ? body.callId : '';
+      if (!callId || !this.callMeta.has(callId)) return jsonResp({ error: 'Tool call not found.' }, 404);
+      const call = await this.readCall(callId);
       if (!call) return jsonResp({ error: 'Tool call not found.' }, 404);
       if (call.status === 'pending_approval') {
         const now = Date.now();
@@ -681,35 +997,45 @@ export class RelaySessionDO {
           call.completedAt = now;
           call.durationMs = now - call.createdAt;
           call.result = { error: call.reason };
+          await this.writeCall(call);
           this.notifyCallDone(call);
         } else {
           call.reason = 'Approved by host.';
+          await this.writeCall(call);
         }
         this.session.updatedAt = now;
-        await this.save();
+        await this.saveSessionMeta();
+        await this.saveCallIndex();
       }
       return jsonResp({ call });
     }
 
-    // POST /api/relay/:id/chunk (host only)
+    // POST /api/relay/:id/chunk (host only) — updates ONLY that single call
     if (action === 'chunk' && method === 'POST') {
       if (role !== 'host') return jsonResp({ error: 'Host authorization required.' }, 403);
       if (this.session.revoked) return jsonResp({ error: 'Session has been revoked.' }, 410);
       const body = await req.json().catch(() => ({}));
-      const call = this.session.calls.find((c) => c.id === body.callId);
+      const callId = typeof body.callId === 'string' ? body.callId : '';
+      if (!callId || !this.callMeta.has(callId)) return jsonResp({ error: 'Tool call not found.' }, 404);
+      const call = await this.readCall(callId);
       if (!call) return jsonResp({ error: 'Tool call not found.' }, 404);
-      const stream = body.stream === 'stderr' ? 'stderr' : 'stdout';
-      const prev = call.result || {};
-      const existing = prev[stream] || '';
-      call.result = { ...prev, [stream]: (existing + String(body.data || '')).slice(-512_000) };
-      call.updatedAt = Date.now();
-      await this.save();
+      if (!TERMINAL_STATUSES.has(call.status)) {
+        const stream = body.stream === 'stderr' ? 'stderr' : 'stdout';
+        const prev = call.result || {};
+        const existing = prev[stream] || '';
+        call.result = { ...prev, [stream]: (existing + String(body.data || '')).slice(-512_000) };
+        call.updatedAt = Date.now();
+        await this.writeCall(call);
+        await this.saveCallIndex();
+      }
       return jsonResp({ ok: true });
     }
 
     // GET /api/relay/:id/calls/:callId (agent or host — poll long-running calls)
     if (action === 'calls' && parts[4] && method === 'GET') {
-      const call = this.session.calls.find((c) => c.id === parts[4]);
+      const callId = parts[4];
+      if (!this.callMeta.has(callId)) return jsonResp({ error: 'Tool call not found.' }, 404);
+      const call = await this.readCall(callId);
       if (!call) return jsonResp({ error: 'Tool call not found.' }, 404);
       return jsonResp({ call });
     }
@@ -718,8 +1044,19 @@ export class RelaySessionDO {
     if (action === 'result' && method === 'POST') {
       if (role !== 'host') return jsonResp({ error: 'Host authorization required.' }, 403);
       if (this.session.revoked) return jsonResp({ error: 'Session has been revoked.' }, 410);
-      const body = await req.json().catch(() => ({}));
-      const call = this.session.calls.find((c) => c.id === body.callId);
+      const raw = await req.text();
+      if (raw.length > MAX_BODY_BYTES + 1024 * 1024) {
+        return jsonResp({ error: 'Result payload exceeds limit.' }, 413);
+      }
+      let body = {};
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return jsonResp({ error: 'Invalid JSON body.' }, 400);
+      }
+      const callId = typeof body.callId === 'string' ? body.callId : '';
+      if (!callId || !this.callMeta.has(callId)) return jsonResp({ error: 'Tool call not found.' }, 404);
+      const call = await this.readCall(callId);
       if (!call) return jsonResp({ error: 'Tool call not found.' }, 404);
       const now = Date.now();
       call.status = body.ok === false ? 'error' : 'completed';
@@ -727,10 +1064,14 @@ export class RelaySessionDO {
       call.completedAt = now;
       call.updatedAt = now;
       call.durationMs = Math.max(0, now - (call.startedAt || call.createdAt));
+      call.trimmed = false;
       this.session.updatedAt = now;
-      await this.save();
+      await this.writeCall(call);
+      await this.pruneCalls();
+      await this.saveSessionMeta();
+      await this.saveCallIndex();
       this.notifyCallDone(call);
-      return jsonResp({ call });
+      return jsonResp({ ok: true, call: summarizeCall(call) });
     }
 
     // POST /api/relay/:id/call (agent or host)
@@ -770,19 +1111,21 @@ export class RelaySessionDO {
         reason: decision.reason,
         ...(status === 'blocked' ? { completedAt: now, durationMs: 0, result: { error: decision.reason } } : {}),
       };
-      this.session.calls.unshift(record);
-      if (this.session.calls.length > MAX_CALLS_PER_SESSION) this.session.calls.length = MAX_CALLS_PER_SESSION;
+      this.callOrder.unshift(record.id);
       this.session.updatedAt = now;
-      await this.save();
+      await this.writeCall(record);
+      await this.pruneCalls();
+      await this.saveSessionMeta();
+      await this.saveCallIndex();
 
       const wait = url.searchParams.get('wait') === 'true';
       if (wait && status !== 'blocked') {
-        const resolved = await this.waitForCall(record.id, 45_000);
+        const resolved = await this.waitForCall(record.id, 40_000);
         if (resolved) return jsonResp({ ok: resolved.status === 'completed', call: resolved, waited: true });
         return jsonResp(
           {
             ok: false,
-            call: record,
+            call: summarizeCall(record),
             waited: true,
             timeout: true,
             note: 'Still pending approval or waiting for Deskline Host to respond.',
@@ -812,7 +1155,7 @@ export class RelaySessionDO {
           id: rpcId,
           result: {
             protocolVersion: '2025-03-26',
-            serverInfo: { name: 'deskline-relay-cf', version: '2.0.0' },
+            serverInfo: { name: 'deskline-relay-cf', version: '2.1.0' },
             capabilities: { tools: {} },
           },
         });
@@ -852,12 +1195,14 @@ export class RelaySessionDO {
           updatedAt: now,
           reason: decision.reason,
         };
-        this.session.calls.unshift(record);
-        if (this.session.calls.length > MAX_CALLS_PER_SESSION) this.session.calls.length = MAX_CALLS_PER_SESSION;
+        this.callOrder.unshift(record.id);
         this.session.updatedAt = now;
-        await this.save();
+        await this.writeCall(record);
+        await this.pruneCalls();
+        await this.saveSessionMeta();
+        await this.saveCallIndex();
 
-        const resolved = await this.waitForCall(record.id, 45_000);
+        const resolved = await this.waitForCall(record.id, 40_000);
         if (!resolved) {
           return jsonResp({
             jsonrpc: '2.0',
@@ -886,46 +1231,58 @@ export class RelaySessionDO {
 
 export default {
   async fetch(req, env) {
-    const url = new URL(req.url);
-    const method = req.method.toUpperCase();
+    try {
+      const url = new URL(req.url);
+      const method = req.method.toUpperCase();
 
-    if (method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+      if (method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
 
-    if (method === 'GET' && url.pathname === '/') {
-      return new Response(landingHtml(url.origin), {
-        headers: { 'Content-Type': 'text/html; charset=utf-8', ...CORS_HEADERS },
-      });
+      if (method === 'GET' && url.pathname === '/') {
+        return new Response(landingHtml(url.origin), {
+          headers: { 'Content-Type': 'text/html; charset=utf-8', ...CORS_HEADERS },
+        });
+      }
+
+      if (method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/health')) {
+        return jsonResp({ ok: true, name: 'Deskline Relay (Cloudflare Workers)', version: '2.1.0', toolCount: 21 });
+      }
+
+      if (method === 'GET' && (url.pathname === '/desk' || url.pathname === '/api/daemon/desk')) {
+        return new Response(deskHelperScript(), {
+          headers: { 'Content-Type': 'text/x-shellscript; charset=utf-8', ...CORS_HEADERS },
+        });
+      }
+
+      if (method === 'POST' && url.pathname === '/api/relay/sessions') {
+        const body = await req.json().catch(() => ({}));
+        const id = makeRandomB64(9);
+        const stub = env.RELAY_SESSIONS.get(env.RELAY_SESSIONS.idFromName(id));
+        const initReq = new Request(`${url.origin}/api/relay/${id}/__init`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id, name: body.name, permissionMode: body.permissionMode }),
+        });
+        return await stub.fetch(initReq);
+      }
+
+      const parts = url.pathname.split('/').filter(Boolean);
+      if (parts[0] === 'api' && parts[1] === 'relay' && parts[2]) {
+        const id = parts[2];
+        const stub = env.RELAY_SESSIONS.get(env.RELAY_SESSIONS.idFromName(id));
+        return await stub.fetch(req);
+      }
+
+      return jsonResp({ error: 'Not found.' }, 404);
+    } catch (err) {
+      console.error('Worker fetch error:', err?.stack || err);
+      return jsonResp(
+        {
+          ok: false,
+          error: err?.message ? `Worker error: ${err.message}` : 'Internal worker error.',
+          code: 'RELAY_WORKER_ERROR',
+        },
+        500
+      );
     }
-
-    if (method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/health')) {
-      return jsonResp({ ok: true, name: 'Deskline Relay (Cloudflare Workers)', version: '2.0.0', toolCount: 21 });
-    }
-
-    if (method === 'GET' && (url.pathname === '/desk' || url.pathname === '/api/daemon/desk')) {
-      return new Response(deskHelperScript(), {
-        headers: { 'Content-Type': 'text/x-shellscript; charset=utf-8', ...CORS_HEADERS },
-      });
-    }
-
-    if (method === 'POST' && url.pathname === '/api/relay/sessions') {
-      const body = await req.json().catch(() => ({}));
-      const id = makeRandomB64(9);
-      const stub = env.RELAY_SESSIONS.get(env.RELAY_SESSIONS.idFromName(id));
-      const initReq = new Request(`${url.origin}/api/relay/${id}/__init`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, name: body.name, permissionMode: body.permissionMode }),
-      });
-      return stub.fetch(initReq);
-    }
-
-    const parts = url.pathname.split('/').filter(Boolean);
-    if (parts[0] === 'api' && parts[1] === 'relay' && parts[2]) {
-      const id = parts[2];
-      const stub = env.RELAY_SESSIONS.get(env.RELAY_SESSIONS.idFromName(id));
-      return stub.fetch(req);
-    }
-
-    return jsonResp({ error: 'Not found.' }, 404);
   },
 };
