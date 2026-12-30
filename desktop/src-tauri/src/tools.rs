@@ -307,7 +307,9 @@ async fn run_shell_streaming(
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("cmd.exe");
-        c.args(["/C", command]);
+        // /S /C "..." with raw_arg preserves inner double quotes instead of Rust's MSVC \" escaping
+        // (cmd.exe does not understand \", which breaks tasklist, powershell -Command, and start "Title")
+        c.raw_arg(format!("/S /C \"{command}\""));
         c
     };
     #[cfg(not(target_os = "windows"))]
