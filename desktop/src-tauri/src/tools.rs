@@ -5,7 +5,9 @@ use reqwest::Client;
 use screenshots::Screen;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -13,6 +15,30 @@ use sysinfo::{Pid, System};
 use walkdir::WalkDir;
 
 const IGNORED_DIRS: &[&str] = &["node_modules", ".git", ".next", "dist", "build", "target"];
+
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        // CREATE_NO_WINDOW prevents hidden console flashes & detached window interference
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(target_os = "windows")]
+    {
+        let pid = child.id().to_string();
+        let mut tk = Command::new("taskkill");
+        tk.args(["/T", "/F", "/PID", &pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        apply_no_window(&mut tk);
+        let _ = tk.status();
+    }
+    let _ = child.kill();
+}
 
 #[derive(Clone)]
 pub struct ToolContext {
@@ -111,11 +137,11 @@ impl ToolContext {
     }
 
     pub fn git_branch(&self) -> Option<String> {
-        let out = Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&self.workspace_root)
-            .output()
-            .ok()?;
+        let mut cmd = Command::new("git");
+        cmd.args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&self.workspace_root);
+        apply_no_window(&mut cmd);
+        let out = cmd.output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -158,60 +184,71 @@ pub async fn execute_tool(
     host_token: &str,
 ) -> (bool, Value) {
     let result = match tool {
-        "shell_exec" => run_shell_streaming(ctx, args, call_id, client, relay_url, session_id, host_token).await,
-        "read_file" => read_file(ctx, args),
-        "write_file" => write_file(ctx, args),
-        "edit_file" => edit_file(ctx, args),
-        "multi_edit" => multi_edit(ctx, args),
-        "delete_file" => delete_file(ctx, args),
-        "move_file" => move_file(ctx, args),
-        "list_dir" => list_dir(ctx, args),
-        "glob_files" => glob_files(ctx, args),
-        "search_files" => search_files(ctx, args),
-        "git_status" => run_git(ctx, &["status", "--short", "--branch"]),
-        "git_diff" => run_git(ctx, &["diff", "--stat"]),
-        "process_list" => process_list(),
-        "process_kill" => process_kill(args),
-        "pty_start" => {
-            let cmd = args.get("command").and_then(|v| v.as_str());
-            let cwd = args
-                .get("cwd")
-                .and_then(|v| v.as_str())
-                .map(|c| ctx.resolve_path(c))
-                .transpose()
-                .and_then(|opt| Ok(opt.unwrap_or_else(|| ctx.workspace_root.clone())));
-            cwd.and_then(|dir| ctx.pty.start(cmd, &dir))
+        "shell_exec" => {
+            run_shell_streaming(ctx, args, call_id, client, relay_url, session_id, host_token).await
         }
-        "pty_write" => {
-            let id = args.get("ptyId").and_then(|v| v.as_str()).unwrap_or("");
-            let data = args.get("data").and_then(|v| v.as_str()).unwrap_or("");
-            ctx.pty.write(id, data)
-        }
-        "pty_read" => {
-            let id = args.get("ptyId").and_then(|v| v.as_str()).unwrap_or("");
-            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
-            ctx.pty.read(id, clear)
-        }
-        "pty_kill" => {
-            let id = args.get("ptyId").and_then(|v| v.as_str()).unwrap_or("");
-            ctx.pty.kill(id)
-        }
-        "clipboard_read" => Clipboard::new()
-            .and_then(|mut c| c.get_text())
-            .map(|text| json!({ "content": text }))
-            .map_err(|e| format!("Clipboard read failed: {e}")),
-        "clipboard_write" => {
-            let text = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            Clipboard::new()
-                .and_then(|mut c| c.set_text(text.to_string()))
-                .map(|_| json!({ "message": format!("Copied {} chars to clipboard", text.len()) }))
-                .map_err(|e| format!("Clipboard write failed: {e}"))
-        }
-        "open_app" => open_target(args),
-        "screenshot" => capture_screenshot(),
-        "system_info" => system_info(ctx),
         "web_fetch" => web_fetch(client, args).await,
-        other => Err(format!("Unsupported tool: {other}")),
+        other_tool => {
+            let tool_name = other_tool.to_string();
+            let ctx_bg = ctx.clone();
+            let args_bg = args.clone();
+            tokio::task::spawn_blocking(move || match tool_name.as_str() {
+                "read_file" => read_file(&ctx_bg, &args_bg),
+                "write_file" => write_file(&ctx_bg, &args_bg),
+                "edit_file" => edit_file(&ctx_bg, &args_bg),
+                "multi_edit" => multi_edit(&ctx_bg, &args_bg),
+                "delete_file" => delete_file(&ctx_bg, &args_bg),
+                "move_file" => move_file(&ctx_bg, &args_bg),
+                "list_dir" => list_dir(&ctx_bg, &args_bg),
+                "glob_files" => glob_files(&ctx_bg, &args_bg),
+                "search_files" => search_files(&ctx_bg, &args_bg),
+                "git_status" => run_git(&ctx_bg, &["status", "--short", "--branch"]),
+                "git_diff" => run_git(&ctx_bg, &["diff", "--stat"]),
+                "process_list" => process_list(),
+                "process_kill" => process_kill(&args_bg),
+                "pty_start" => {
+                    let cmd = args_bg.get("command").and_then(|v| v.as_str());
+                    let cwd = args_bg
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(|c| ctx_bg.resolve_path(c))
+                        .transpose()
+                        .map(|opt| opt.unwrap_or_else(|| ctx_bg.workspace_root.clone()));
+                    cwd.and_then(|dir| ctx_bg.pty.start(cmd, &dir))
+                }
+                "pty_write" => {
+                    let id = args_bg.get("ptyId").and_then(|v| v.as_str()).unwrap_or("");
+                    let data = args_bg.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                    ctx_bg.pty.write(id, data)
+                }
+                "pty_read" => {
+                    let id = args_bg.get("ptyId").and_then(|v| v.as_str()).unwrap_or("");
+                    let clear = args_bg.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+                    ctx_bg.pty.read(id, clear)
+                }
+                "pty_kill" => {
+                    let id = args_bg.get("ptyId").and_then(|v| v.as_str()).unwrap_or("");
+                    ctx_bg.pty.kill(id)
+                }
+                "clipboard_read" => Clipboard::new()
+                    .and_then(|mut c| c.get_text())
+                    .map(|text| json!({ "content": text }))
+                    .map_err(|e| format!("Clipboard read failed: {e}")),
+                "clipboard_write" => {
+                    let text = args_bg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    Clipboard::new()
+                        .and_then(|mut c| c.set_text(text.to_string()))
+                        .map(|_| json!({ "message": format!("Copied {} chars to clipboard", text.len()) }))
+                        .map_err(|e| format!("Clipboard write failed: {e}"))
+                }
+                "open_app" => open_target(&args_bg),
+                "screenshot" => capture_screenshot(),
+                "system_info" => system_info(&ctx_bg),
+                other => Err(format!("Unsupported tool: {other}")),
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Tool worker panicked: {e}")))
+        }
     };
 
     match result {
@@ -235,6 +272,7 @@ async fn post_chunk(
     let url = format!("{relay_url}/api/relay/{session_id}/chunk");
     let _ = client
         .post(url)
+        .timeout(Duration::from_secs(4))
         .bearer_auth(host_token)
         .json(&json!({ "callId": call_id, "stream": stream, "data": data }))
         .send()
@@ -279,31 +317,49 @@ async fn run_shell_streaming(
         c
     };
 
+    apply_no_window(&mut cmd);
     let mut child = cmd
         .current_dir(&cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Failed to execute command: {e}"))?;
 
-    // Drain stdout and stderr concurrently on separate threads so large stderr output cannot deadlock
+    // Drain stdout and stderr concurrently as raw UTF-8-lossy byte chunks so nothing blocks or drops
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(&'static str, String)>();
-    let out_thread = child.stdout.take().map(|stdout| {
+    let out_thread = child.stdout.take().map(|mut stdout| {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().flatten() {
-                if tx.send(("stdout", format!("{line}\n"))).is_err() {
-                    break;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if tx.send(("stdout", text)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
         })
     });
-    let err_thread = child.stderr.take().map(|stderr| {
+    let err_thread = child.stderr.take().map(|mut stderr| {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().flatten() {
-                if tx.send(("stderr", format!("{line}\n"))).is_err() {
-                    break;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if tx.send(("stderr", text)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
         })
@@ -313,6 +369,9 @@ async fn run_shell_streaming(
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut stdout_buf = String::new();
     let mut stderr_buf = String::new();
+    let mut pending_out = String::new();
+    let mut pending_err = String::new();
+    let mut last_flush = Instant::now();
     let mut timed_out = false;
     let exit_code: Option<i32>;
 
@@ -321,12 +380,33 @@ async fn run_shell_streaming(
             if stream == "stdout" {
                 if stdout_buf.len() < 512_000 {
                     stdout_buf.push_str(&chunk);
-                    post_chunk(client, relay_url, session_id, host_token, call_id, "stdout", &chunk).await;
+                    if pending_out.len() < 64_000 {
+                        pending_out.push_str(&chunk);
+                    }
                 }
             } else if stderr_buf.len() < 256_000 {
                 stderr_buf.push_str(&chunk);
-                post_chunk(client, relay_url, session_id, host_token, call_id, "stderr", &chunk).await;
+                if pending_err.len() < 64_000 {
+                    pending_err.push_str(&chunk);
+                }
             }
+        }
+
+        // Batch chunk uploads so noisy commands never flood the Durable Object with 1 POST per line
+        let should_flush = (!pending_out.is_empty() || !pending_err.is_empty())
+            && (last_flush.elapsed() >= Duration::from_millis(750)
+                || pending_out.len() >= 16_384
+                || pending_err.len() >= 16_384);
+        if should_flush {
+            if !pending_out.is_empty() {
+                let data = std::mem::take(&mut pending_out);
+                post_chunk(client, relay_url, session_id, host_token, call_id, "stdout", &data).await;
+            }
+            if !pending_err.is_empty() {
+                let data = std::mem::take(&mut pending_err);
+                post_chunk(client, relay_url, session_id, host_token, call_id, "stderr", &data).await;
+            }
+            last_flush = Instant::now();
         }
 
         if let Some(status) = child
@@ -339,8 +419,14 @@ async fn run_shell_streaming(
 
         if Instant::now() >= deadline {
             timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
+            let wait_deadline = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < wait_deadline {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
             stderr_buf.push_str(&format!("\nCommand timed out after {timeout_ms}ms\n"));
             exit_code = Some(124);
             break;
@@ -349,22 +435,34 @@ async fn run_shell_streaming(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    if let Some(t) = out_thread {
-        let _ = t.join();
+    // Never block forever waiting on pipe-reader threads if a grandchild process inherited handles
+    let drain_deadline = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < drain_deadline {
+        let out_done = out_thread.as_ref().map(|t| t.is_finished()).unwrap_or(true);
+        let err_done = err_thread.as_ref().map(|t| t.is_finished()).unwrap_or(true);
+        while let Ok((stream, chunk)) = rx.try_recv() {
+            if stream == "stdout" {
+                if stdout_buf.len() < 512_000 {
+                    stdout_buf.push_str(&chunk);
+                }
+            } else if stderr_buf.len() < 256_000 {
+                stderr_buf.push_str(&chunk);
+            }
+        }
+        if out_done && err_done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    if let Some(t) = err_thread {
-        let _ = t.join();
-    }
-    // Flush any final buffered lines emitted right before exit
+    drop(out_thread);
+    drop(err_thread);
     while let Ok((stream, chunk)) = rx.try_recv() {
         if stream == "stdout" {
             if stdout_buf.len() < 512_000 {
                 stdout_buf.push_str(&chunk);
-                post_chunk(client, relay_url, session_id, host_token, call_id, "stdout", &chunk).await;
             }
         } else if stderr_buf.len() < 256_000 {
             stderr_buf.push_str(&chunk);
-            post_chunk(client, relay_url, session_id, host_token, call_id, "stderr", &chunk).await;
         }
     }
 
@@ -734,11 +832,10 @@ fn search_files(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
 }
 
 fn run_git(ctx: &ToolContext, git_args: &[&str]) -> Result<Value, String> {
-    let out = Command::new("git")
-        .args(git_args)
-        .current_dir(&ctx.workspace_root)
-        .output()
-        .map_err(|e| format!("git failed: {e}"))?;
+    let mut cmd = Command::new("git");
+    cmd.args(git_args).current_dir(&ctx.workspace_root);
+    apply_no_window(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("git failed: {e}"))?;
     Ok(json!({
         "stdout": String::from_utf8_lossy(&out.stdout),
         "stderr": String::from_utf8_lossy(&out.stderr),
@@ -747,8 +844,7 @@ fn run_git(ctx: &ToolContext, git_args: &[&str]) -> Result<Value, String> {
 }
 
 fn process_list() -> Result<Value, String> {
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    let sys = System::new_all();
     let mut list: Vec<Value> = sys
         .processes()
         .iter()
@@ -768,8 +864,7 @@ fn process_list() -> Result<Value, String> {
 
 fn process_kill(args: &Value) -> Result<Value, String> {
     let pid_val = args.get("pid").and_then(|v| v.as_u64()).ok_or("Missing numeric pid")?;
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    let sys = System::new_all();
     let pid = Pid::from_u32(pid_val as u32);
     let Some(proc_) = sys.process(pid) else {
         return Err(format!("Process {pid_val} not found"));
@@ -891,8 +986,7 @@ fn capture_screenshot() -> Result<Value, String> {
 }
 
 fn system_info(ctx: &ToolContext) -> Result<Value, String> {
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    let sys = System::new_all();
     Ok(json!({
         "system": {
             "hostname": System::host_name().unwrap_or_else(|| "local-host".into()),

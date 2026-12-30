@@ -27,7 +27,8 @@ const DEFAULT_BLOCKED_PATTERNS = [
   'chmod -R 777 /',
 ];
 
-const HOST_HEARTBEAT_TTL_MS = 20_000;
+const HOST_HEARTBEAT_TTL_MS = 45_000;
+const STALE_RUNNING_CALL_MS = 11 * 60 * 1000; // Auto-fail calls stuck running > 11 min
 const MAX_CALLS_PER_SESSION = 150;
 const MAX_FULL_PAYLOAD_CALLS = 25; // Keep full multi-MB args/results only for recent finished calls
 const MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MB for large files & patches
@@ -956,10 +957,26 @@ export class RelaySessionDO {
       if (this.session.revoked) return jsonResp({ error: 'Session has been revoked.' }, 410);
       const now = Date.now();
       const claimed = [];
-      for (let i = this.callOrder.length - 1; i >= 0 && claimed.length < 5; i--) {
+      let indexDirty = false;
+      for (let i = this.callOrder.length - 1; i >= 0; i--) {
         const id = this.callOrder[i];
         const meta = this.callMeta.get(id);
-        if (meta && meta.status === 'queued') {
+        if (!meta) continue;
+        if (meta.status === 'running' && now - (meta.startedAt || meta.updatedAt || meta.createdAt) > STALE_RUNNING_CALL_MS) {
+          const stale = await this.readCall(id);
+          if (stale && stale.status === 'running') {
+            stale.status = 'error';
+            stale.result = { error: 'Tool call timed out without a result from Deskline Host.' };
+            stale.completedAt = now;
+            stale.updatedAt = now;
+            stale.durationMs = Math.max(0, now - (stale.startedAt || stale.createdAt));
+            await this.writeCall(stale);
+            this.notifyCallDone(stale);
+            indexDirty = true;
+          }
+          continue;
+        }
+        if (meta.status === 'queued' && claimed.length < 5) {
           const c = await this.readCall(id);
           if (c && c.status === 'queued') {
             c.status = 'running';
@@ -967,10 +984,11 @@ export class RelaySessionDO {
             c.updatedAt = now;
             await this.writeCall(c);
             claimed.push({ ...c });
+            indexDirty = true;
           }
         }
       }
-      if (claimed.length > 0) {
+      if (indexDirty) {
         this.session.updatedAt = now;
         await this.saveSessionMeta();
         await this.saveCallIndex();
@@ -1020,13 +1038,17 @@ export class RelaySessionDO {
       const call = await this.readCall(callId);
       if (!call) return jsonResp({ error: 'Tool call not found.' }, 404);
       if (!TERMINAL_STATUSES.has(call.status)) {
+        const prevParts = this.callParts.get(callId) || 0;
         const stream = body.stream === 'stderr' ? 'stderr' : 'stdout';
         const prev = call.result || {};
         const existing = prev[stream] || '';
         call.result = { ...prev, [stream]: (existing + String(body.data || '')).slice(-512_000) };
         call.updatedAt = Date.now();
         await this.writeCall(call);
-        await this.saveCallIndex();
+        const nextParts = this.callParts.get(callId) || 0;
+        if (nextParts !== prevParts) {
+          await this.saveCallIndex();
+        }
       }
       return jsonResp({ ok: true });
     }
@@ -1155,7 +1177,7 @@ export class RelaySessionDO {
           id: rpcId,
           result: {
             protocolVersion: '2025-03-26',
-            serverInfo: { name: 'deskline-relay-cf', version: '2.1.0' },
+            serverInfo: { name: 'deskline-relay-cf', version: '2.2.0' },
             capabilities: { tools: {} },
           },
         });
@@ -1244,7 +1266,7 @@ export default {
       }
 
       if (method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/health')) {
-        return jsonResp({ ok: true, name: 'Deskline Relay (Cloudflare Workers)', version: '2.1.0', toolCount: 21 });
+        return jsonResp({ ok: true, name: 'Deskline Relay (Cloudflare Workers)', version: '2.2.0', toolCount: TOOL_SPECS.length });
       }
 
       if (method === 'GET' && (url.pathname === '/desk' || url.pathname === '/api/daemon/desk')) {
