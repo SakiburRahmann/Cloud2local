@@ -11,6 +11,7 @@ const browseBtn = document.getElementById('browse-btn');
 const permissionSelect = document.getElementById('permission-mode');
 const fullAccessInput = document.getElementById('full-access');
 const startOnlineBtn = document.getElementById('start-online-btn');
+const startTailscaleBtn = document.getElementById('start-tailscale-btn');
 const startLocalBtn = document.getElementById('start-local-btn');
 const stopBtn = document.getElementById('stop-btn');
 const tunnelHint = document.getElementById('tunnel-hint');
@@ -43,10 +44,11 @@ const STORAGE_MODE = 'deskline-permission-mode';
 const STORAGE_RELAY = 'deskline-last-relay-url';
 
 const state = {
-  mode: 'idle', // 'idle' | 'connecting' | 'relay_online' | 'local_running'
+  mode: 'idle', // 'idle' | 'connecting' | 'relay_online' | 'tailscale_online' | 'local_running'
   relayUrl: DEFAULT_RELAY,
   sessionId: '',
   localUrl: '',
+  publicUrl: '',
   agentToken: '',
   activeTab: 'prompt',
   approvals: new Map(),
@@ -130,15 +132,18 @@ Available tools (24 total — supports large files up to 10 MB & long commands u
 Always run Step 1 first and inspect the workspace with list_dir or system_info before editing.`;
   }
 
-  // Local-only mode (127.0.0.1)
-  const local = state.localUrl || 'http://127.0.0.1:47831';
+  // Direct standalone mode (Tailscale Funnel public URL or 127.0.0.1 local-only)
+  const directBase = state.mode === 'tailscale_online' && state.publicUrl
+    ? state.publicUrl
+    : (state.localUrl || 'http://127.0.0.1:47831');
+
   if (state.activeTab === 'mcp') {
     return JSON.stringify(
       {
         mcpServers: {
           deskline: {
             type: 'http',
-            url: `${local}/api/mcp`,
+            url: `${directBase}/api/mcp`,
             headers: { Authorization: `Bearer ${tok}` },
           },
         },
@@ -148,13 +153,47 @@ Always run Step 1 first and inspect the workspace with list_dir or system_info b
     );
   }
   if (state.activeTab === 'curl') {
-    return `curl -sS -X POST "${local}/api/call" \\
-  -H "Authorization: Bearer ${tok}" \\
+    return `export DESKLINE_URL="${directBase}"
+export DESKLINE_AGENT_TOKEN="${tok}"
+
+curl -fsSL -m 15 "$DESKLINE_URL/health"
+curl -sS -X POST "$DESKLINE_URL/api/call" \\
+  -H "Authorization: Bearer $DESKLINE_AGENT_TOKEN" \\
   -H "Content-Type: application/json" \\
   -d '{"tool":"system_info","args":{}}'`;
   }
+  if (state.mode === 'tailscale_online' && state.publicUrl) {
+    return `You can operate on my laptop directly via my Tailscale Funnel HTTPS bridge (no Cloudflare limits; your own shell runs in a cloud sandbox, NOT on my laptop).
+
+export DESKLINE_URL="${directBase}"
+export DESKLINE_AGENT_TOKEN="${tok}"
+
+Step 1 — Verify reachability first (if this fails, STOP and tell me):
+curl -fsSL -m 15 "$DESKLINE_URL/health"
+
+Step 2 — Optional helper script (works anywhere with bash + python3):
+curl -fsSL -m 15 "$DESKLINE_URL/desk" -o /tmp/desk && chmod +x /tmp/desk
+/tmp/desk info
+/tmp/desk ls .
+
+Or call the API directly:
+POST $DESKLINE_URL/api/call
+Authorization: Bearer $DESKLINE_AGENT_TOKEN
+Content-Type: application/json
+Body: { "tool": "<tool_name>", "args": { ... } }
+
+Available tools (24 total — large files up to 10 MB & long commands up to 10 min):
+- system_info / list_dir / glob_files / search_files / read_file (supports startLine/endLine)
+- write_file / edit_file / multi_edit / move_file / delete_file
+- shell_exec ({ "command": "...", "timeoutMs": 600000 })
+- pty_start / pty_write / pty_read / pty_kill
+- git_status / git_diff / process_list / process_kill
+- clipboard_read / clipboard_write / open_app / screenshot / web_fetch
+
+Always run Step 1 first and inspect the workspace with list_dir or system_info before editing.`;
+  }
   return `Local-only endpoint (ONLY for tools running directly on this laptop):
-POST ${local}/api/call
+POST ${directBase}/api/call
 Authorization: Bearer ${tok}
 Content-Type: application/json
 Body: { "tool": "system_info", "args": {} }`;
@@ -164,44 +203,57 @@ function render() {
   const isIdle = state.mode === 'idle';
   const isConnecting = state.mode === 'connecting';
   const isOnline = state.mode === 'relay_online';
+  const isTailscale = state.mode === 'tailscale_online';
   const isLocal = state.mode === 'local_running';
 
   startOnlineBtn.disabled = !isIdle;
+  startTailscaleBtn.disabled = !isIdle;
   startLocalBtn.disabled = !isIdle;
   stopBtn.disabled = isIdle;
 
   if (isConnecting) {
-    startOnlineBtn.textContent = 'Connecting...';
     statusLabel.textContent = 'Connecting...';
     statusLabel.className = 'status busy';
-    tunnelHint.textContent = `Connecting directly to Cloudflare Relay (${state.relayUrl})...`;
+    tunnelHint.textContent = 'Starting bridge and verifying public HTTPS connection...';
   } else if (isOnline) {
     startOnlineBtn.textContent = 'Online ✓';
-    statusLabel.textContent = 'Online for Cloud AIs';
+    statusLabel.textContent = 'Online (Cloudflare Relay)';
     statusLabel.className = 'status online';
     tunnelHint.innerHTML =
-      'Connected directly to your permanent <strong>Cloudflare HTTPS relay</strong> (no tunnels, no 60-min limit). Click <strong>Copy Cloud AI Prompt</strong> below and paste it into GLM / Manus / Devin / Claude.';
+      'Connected to your <strong>Cloudflare HTTPS relay</strong> (25s long-polling enabled to save free quota). Click <strong>Copy Cloud AI Prompt</strong> below.';
+  } else if (isTailscale) {
+    startTailscaleBtn.textContent = 'Tailscale Live ✓';
+    statusLabel.textContent = 'Online (Tailscale Funnel)';
+    statusLabel.className = 'status online';
+    tunnelHint.innerHTML =
+      'Direct <strong>Tailscale Funnel</strong> HTTPS bridge active (zero Cloudflare limits). Click <strong>Copy Cloud AI Prompt</strong> below.';
   } else if (isLocal) {
     startOnlineBtn.textContent = 'Start & Go Online (1 Click)';
+    startTailscaleBtn.textContent = 'Tailscale Funnel (No Limit)';
     statusLabel.textContent = 'Running locally';
     statusLabel.className = 'status local';
     tunnelHint.innerHTML =
-      'Running on this laptop only (<code>127.0.0.1</code>). Click <strong>Stop</strong> then <strong>Start &amp; Go Online</strong> to connect cloud AIs.';
+      'Running on this laptop only (<code>127.0.0.1</code>). Click <strong>Stop</strong> then <strong>Tailscale Funnel</strong> or <strong>Start &amp; Go Online</strong> for cloud AIs.';
   } else {
     startOnlineBtn.textContent = 'Start & Go Online (1 Click)';
+    startTailscaleBtn.textContent = 'Tailscale Funnel (No Limit)';
     statusLabel.textContent = 'Stopped';
     statusLabel.className = 'status stopped';
     tunnelHint.innerHTML =
-      'Click <strong>Start &amp; Go Online</strong> for cloud AIs (Z.ai / GLM, Manus, Devin, Claude web). Uses your permanent Cloudflare HTTPS relay — no tunnels needed.';
+      'Click <strong>Start &amp; Go Online</strong> (Cloudflare relay, optimized with 25s long-polling), or <strong>Tailscale Funnel</strong> for unlimited direct laptop access without Cloudflare.';
   }
 
-  if (isOnline || isLocal) {
+  if (isOnline || isTailscale || isLocal) {
     connectPanel.classList.remove('hidden');
-    activeUrlEl.textContent = isOnline ? `${state.relayUrl} (session ${state.sessionId})` : state.localUrl;
+    activeUrlEl.textContent = isOnline
+      ? `${state.relayUrl} (session ${state.sessionId})`
+      : isTailscale
+        ? state.publicUrl
+        : state.localUrl;
     snippetOutput.textContent = buildSnippet();
     copySnippetBtn.disabled = false;
     copySnippetBtn.textContent =
-      isOnline && state.activeTab === 'prompt'
+      (isOnline || isTailscale) && state.activeTab === 'prompt'
         ? 'Copy Cloud AI Prompt'
         : isLocal && state.activeTab === 'prompt'
           ? 'Copy Local Prompt'
@@ -286,7 +338,7 @@ async function syncConfigIfRunning() {
   const cfg = currentConfig();
   savePreferences(cfg);
   if (!invoke) return;
-  if (state.mode === 'local_running') {
+  if (state.mode === 'local_running' || state.mode === 'tailscale_online') {
     await invoke('update_standalone_config', { config: cfg }).catch(() => {});
   } else if (state.mode === 'relay_online') {
     await invoke('update_relay_permission_mode', { mode: cfg.permission_mode }).catch(() => {});
@@ -334,6 +386,15 @@ async function init() {
       if (event.payload.relay_url) state.relayUrl = event.payload.relay_url;
       if (event.payload.session_id) state.sessionId = event.payload.session_id;
       state.mode = 'relay_online';
+      render();
+    }
+  });
+
+  await listen('deskline-tunnel', (event) => {
+    const st = event.payload?.status;
+    if (st === 'online' && event.payload?.provider === 'tailscale' && event.payload?.public_url) {
+      state.publicUrl = event.payload.public_url;
+      state.mode = 'tailscale_online';
       render();
     }
   });
@@ -392,6 +453,27 @@ async function init() {
     }
   });
 
+  startTailscaleBtn.addEventListener('click', async () => {
+    try {
+      const cfg = currentConfig();
+      savePreferences(cfg);
+      state.mode = 'connecting';
+      state.publicUrl = '';
+      render();
+      const st = await invoke('start_tailscale_funnel', { config: cfg });
+      state.localUrl = st.local_url;
+      state.agentToken = st.agent_token;
+      const tst = await invoke('tunnel_status');
+      state.publicUrl = tst.public_url || '';
+      state.mode = state.publicUrl ? 'tailscale_online' : 'local_running';
+      render();
+    } catch (err) {
+      state.mode = 'idle';
+      appendLog(`Tailscale Funnel: ${err}`);
+      render();
+    }
+  });
+
   startLocalBtn.addEventListener('click', async () => {
     try {
       const cfg = currentConfig();
@@ -410,10 +492,11 @@ async function init() {
     await invoke('stop_standalone');
     state.mode = 'idle';
     state.sessionId = '';
+    state.publicUrl = '';
     state.agentToken = '';
     state.approvals.clear();
     render();
-    appendLog('Stopped and revoked session.');
+    appendLog('Stopped.');
   });
 
   rotateTokenBtn.addEventListener('click', async () => {

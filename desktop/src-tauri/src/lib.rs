@@ -105,6 +105,18 @@ async fn start_online(
 }
 
 #[tauri::command]
+async fn start_tailscale_funnel(
+    app: AppHandle,
+    server: State<'_, StandaloneServer>,
+    tunnel: State<'_, TunnelManager>,
+    config: StandaloneConfig,
+) -> Result<StandaloneStatus, String> {
+    let status = server.start(app.clone(), config).await?;
+    tunnel.start_tailscale_funnel(app, status.port).await?;
+    Ok(status)
+}
+
+#[tauri::command]
 fn stop_tunnel(tunnel: State<'_, TunnelManager>) {
     tunnel.stop();
 }
@@ -179,6 +191,7 @@ pub fn run() {
             resolve_approval,
             start_tunnel,
             start_online,
+            start_tailscale_funnel,
             stop_tunnel,
             tunnel_status,
             start_host,

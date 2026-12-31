@@ -23,6 +23,83 @@ pub struct TunnelManager {
     generation: Arc<AtomicU64>,
 }
 
+fn find_tailscale_bin() -> Option<PathBuf> {
+    if let Some(p) = find_system_bin("tailscale") {
+        return Some(p);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for candidate in [
+            r"C:\Program Files\Tailscale\tailscale.exe",
+            r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let p = PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+async fn download_and_launch_tailscale_installer(app: &AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let base = dirs::data_local_dir()
+            .or_else(dirs::home_dir)
+            .ok_or("Could not find AppData directory.")?;
+        let msi_path = base.join("Deskline").join("bin").join("tailscale-setup-amd64.msi");
+        if let Some(parent) = msi_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        }
+        let _ = app.emit(
+            "deskline-log",
+            json!({ "level": "info", "message": "Tailscale not found. Downloading official Tailscale installer..." }),
+        );
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(180))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let resp = client
+            .get("https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi")
+            .send()
+            .await
+            .map_err(|e| format!("Download failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Tailscale download failed (HTTP {})", resp.status()));
+        }
+        let bytes = resp.bytes().await.map_err(|e| format!("Read failed: {e}"))?;
+        std::fs::write(&msi_path, &bytes).map_err(|e| format!("Save failed: {e}"))?;
+
+        let _ = app.emit(
+            "deskline-log",
+            json!({ "level": "info", "message": "Launching Tailscale installer. Accept the Windows prompt to finish setup, then click Tailscale Funnel again." }),
+        );
+        Command::new("msiexec")
+            .args(["/i", &msi_path.to_string_lossy()])
+            .spawn()
+            .map_err(|e| format!("Failed launching Tailscale installer: {e}"))?;
+        return Err("Tailscale installer launched. Finish installing it, then click Tailscale Funnel again.".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        Err("Install Tailscale via: brew install --cask tailscale (or https://tailscale.com/download/mac)".into())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        Err("Install Tailscale via: curl -fsSL https://tailscale.com/install.sh | sh".into())
+    }
+}
+
 fn managed_binary_path() -> Option<PathBuf> {
     let base = dirs::data_local_dir().or_else(dirs::home_dir)?;
     #[cfg(target_os = "windows")]
@@ -233,7 +310,165 @@ impl TunnelManager {
 
     pub fn stop(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        let was_tailscale = self
+            .provider
+            .lock()
+            .ok()
+            .map(|g| g.as_deref() == Some("tailscale"))
+            .unwrap_or(false);
         self.kill_child_only();
+        if was_tailscale {
+            if let Some(ts) = find_tailscale_bin() {
+                let mut cmd = Command::new(ts);
+                cmd.args(["funnel", "reset"]);
+                apply_no_window(&mut cmd);
+                let _ = cmd.output();
+            }
+        }
+    }
+
+    pub async fn start_tailscale_funnel(&self, app: AppHandle, local_port: u16) -> Result<String, String> {
+        self.stop();
+        let my_gen = self.generation.load(Ordering::SeqCst);
+
+        let ts_bin = match find_tailscale_bin() {
+            Some(p) => p,
+            None => {
+                download_and_launch_tailscale_installer(&app).await?;
+                unreachable!()
+            }
+        };
+
+        let _ = app.emit(
+            "deskline-log",
+            json!({ "level": "info", "message": "Checking Tailscale status..." }),
+        );
+
+        let ts_for_status = ts_bin.clone();
+        let status_out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(ts_for_status);
+            cmd.args(["status", "--json"]);
+            apply_no_window(&mut cmd);
+            cmd.output()
+        })
+        .await
+        .map_err(|e| format!("Task error: {e}"))?
+        .map_err(|e| format!("Failed running tailscale status: {e}"))?;
+
+        let mut status_json: serde_json::Value =
+            serde_json::from_slice(&status_out.stdout).unwrap_or_else(|_| json!({}));
+        let backend_state = status_json
+            .get("BackendState")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        if backend_state != "Running" {
+            let _ = app.emit(
+                "deskline-log",
+                json!({ "level": "info", "message": "Sign in to Tailscale in your browser window to continue..." }),
+            );
+            let ts_for_up = ts_bin.clone();
+            let up_out = tokio::task::spawn_blocking(move || {
+                let mut cmd = Command::new(ts_for_up);
+                cmd.args(["up"]);
+                apply_no_window(&mut cmd);
+                cmd.output()
+            })
+            .await
+            .map_err(|e| format!("Task error: {e}"))?
+            .map_err(|e| format!("Failed running tailscale up: {e}"))?;
+
+            if !up_out.status.success() {
+                let err_txt = String::from_utf8_lossy(&up_out.stderr).trim().to_string();
+                return Err(if err_txt.is_empty() {
+                    "Tailscale login did not complete.".into()
+                } else {
+                    err_txt
+                });
+            }
+
+            let ts_for_status2 = ts_bin.clone();
+            let status_out2 = tokio::task::spawn_blocking(move || {
+                let mut cmd = Command::new(ts_for_status2);
+                cmd.args(["status", "--json"]);
+                apply_no_window(&mut cmd);
+                cmd.output()
+            })
+            .await
+            .map_err(|e| format!("Task error: {e}"))?
+            .map_err(|e| format!("Failed reading tailscale status: {e}"))?;
+            status_json = serde_json::from_slice(&status_out2.stdout).unwrap_or_else(|_| json!({}));
+        }
+
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            return Err("Cancelled".into());
+        }
+
+        let dns_name = status_json
+            .get("Self")
+            .and_then(|s| s.get("DNSName"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim_end_matches('.').to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or("Tailscale is running, but MagicDNS name is missing. Enable MagicDNS + Funnel in your Tailscale admin console.")?;
+
+        let _ = app.emit(
+            "deskline-log",
+            json!({ "level": "info", "message": format!("Opening Tailscale Funnel for https://{dns_name} -> 127.0.0.1:{local_port}...") }),
+        );
+
+        let ts_for_funnel = ts_bin.clone();
+        let funnel_out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(ts_for_funnel);
+            cmd.args(["funnel", "--bg", &local_port.to_string()]);
+            apply_no_window(&mut cmd);
+            cmd.output()
+        })
+        .await
+        .map_err(|e| format!("Task error: {e}"))?
+        .map_err(|e| format!("Failed running tailscale funnel: {e}"))?;
+
+        if !funnel_out.status.success() {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&funnel_out.stdout),
+                String::from_utf8_lossy(&funnel_out.stderr)
+            )
+            .trim()
+            .to_string();
+            return Err(if combined.is_empty() {
+                "Tailscale Funnel failed. Make sure Funnel is enabled in your Tailscale ACL policy.".into()
+            } else {
+                combined
+            });
+        }
+
+        let public_url = format!("https://{dns_name}");
+        let ok = verify_public_health(&public_url, 8, 1500).await;
+        if !ok {
+            let _ = app.emit(
+                "deskline-log",
+                json!({ "level": "warn", "message": format!("Tailscale Funnel enabled at {public_url}, waiting for TLS cert warmup...") }),
+            );
+        } else {
+            let _ = app.emit(
+                "deskline-log",
+                json!({ "level": "ok", "message": format!("Tailscale Funnel live (no Cloudflare limits): {public_url}") }),
+            );
+        }
+
+        if let Ok(mut g) = self.public_url.lock() {
+            *g = Some(public_url.clone());
+        }
+        if let Ok(mut p) = self.provider.lock() {
+            *p = Some("tailscale".into());
+        }
+        let _ = app.emit(
+            "deskline-tunnel",
+            json!({ "status": "online", "public_url": public_url, "provider": "tailscale" }),
+        );
+
+        Ok(public_url)
     }
 
     async fn try_pinggy(&self, app: &AppHandle, local_port: u16, my_gen: u64) -> Result<String, String> {

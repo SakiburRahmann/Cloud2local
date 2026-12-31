@@ -325,7 +325,7 @@ impl RelayController {
 
         tauri::async_runtime::spawn(async move {
             let hb_client = build_client(10);
-            let poll_client = build_client(15);
+            let poll_client = build_client(35);
             let tool_client = build_client(30);
             let tool_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TOOLS));
 
@@ -434,7 +434,7 @@ impl RelayController {
                 let mut branch = cached_branch;
                 let mut last_branch_refresh = Instant::now();
                 while hb_running.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(Duration::from_secs(20)).await;
                     if !hb_running.load(Ordering::SeqCst) {
                         break;
                     }
@@ -477,8 +477,8 @@ impl RelayController {
             let mut consecutive_poll_errors: u32 = 0;
 
             while running.load(Ordering::SeqCst) {
-                let poll_url = format!("{relay_url}/api/relay/{session_id}/poll");
-                let mut sleep_ms = 650u64;
+                let poll_url = format!("{relay_url}/api/relay/{session_id}/poll?wait=25000");
+                let mut sleep_ms = 100u64;
 
                 match poll_client
                     .get(&poll_url)

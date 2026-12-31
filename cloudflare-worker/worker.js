@@ -520,6 +520,7 @@ export class RelaySessionDO {
     this.callParts = new Map(); // id -> number of chunk keys (0 if inline)
     this.loaded = false;
     this.waiters = new Map();  // callId -> Set<resolve>
+    this.pollWaiters = new Set(); // active long-poll waiters
   }
 
   callKey(id) {
@@ -773,6 +774,64 @@ export class RelaySessionDO {
     };
   }
 
+  notifyPollWaiters() {
+    if (this.pollWaiters.size === 0) return;
+    const list = [...this.pollWaiters];
+    this.pollWaiters.clear();
+    for (const wake of list) wake();
+  }
+
+  waitForWork(timeoutMs = 25_000) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pollWaiters.delete(wake);
+        resolve();
+      }, timeoutMs);
+      const wake = () => {
+        clearTimeout(timer);
+        this.pollWaiters.delete(wake);
+        resolve();
+      };
+      this.pollWaiters.add(wake);
+    });
+  }
+
+  async claimQueuedCalls(now) {
+    const claimed = [];
+    let indexDirty = false;
+    for (let i = this.callOrder.length - 1; i >= 0; i--) {
+      const id = this.callOrder[i];
+      const meta = this.callMeta.get(id);
+      if (!meta) continue;
+      if (meta.status === 'running' && now - (meta.startedAt || meta.updatedAt || meta.createdAt) > STALE_RUNNING_CALL_MS) {
+        const stale = await this.readCall(id);
+        if (stale && stale.status === 'running') {
+          stale.status = 'error';
+          stale.result = { error: 'Tool call timed out without a result from Deskline Host.' };
+          stale.completedAt = now;
+          stale.updatedAt = now;
+          stale.durationMs = Math.max(0, now - (stale.startedAt || stale.createdAt));
+          await this.writeCall(stale);
+          this.notifyCallDone(stale);
+          indexDirty = true;
+        }
+        continue;
+      }
+      if (meta.status === 'queued' && claimed.length < 5) {
+        const c = await this.readCall(id);
+        if (c && c.status === 'queued') {
+          c.status = 'running';
+          c.startedAt = now;
+          c.updatedAt = now;
+          await this.writeCall(c);
+          claimed.push({ ...c });
+          indexDirty = true;
+        }
+      }
+    }
+    return { claimed, indexDirty };
+  }
+
   notifyCallDone(call) {
     const set = this.waiters.get(call.id);
     if (!set) return;
@@ -921,6 +980,7 @@ export class RelaySessionDO {
       this.session.updatedAt = Date.now();
       await this.saveSessionMeta();
       if (indexDirty) await this.saveCallIndex();
+      if (patch.revoked === true) this.notifyPollWaiters();
       return jsonResp({ session: await this.snapshot('host') });
     }
 
@@ -951,46 +1011,31 @@ export class RelaySessionDO {
       return jsonResp({ ok: true, host: this.session.host, pendingApprovals });
     }
 
-    // GET /api/relay/:id/poll (host only)
+    // GET /api/relay/:id/poll (host only, supports ?wait=25000 long-polling)
     if (action === 'poll' && method === 'GET') {
       if (role !== 'host') return jsonResp({ error: 'Host authorization required.' }, 403);
       if (this.session.revoked) return jsonResp({ error: 'Session has been revoked.' }, 410);
-      const now = Date.now();
-      const claimed = [];
-      let indexDirty = false;
-      for (let i = this.callOrder.length - 1; i >= 0; i--) {
-        const id = this.callOrder[i];
-        const meta = this.callMeta.get(id);
-        if (!meta) continue;
-        if (meta.status === 'running' && now - (meta.startedAt || meta.updatedAt || meta.createdAt) > STALE_RUNNING_CALL_MS) {
-          const stale = await this.readCall(id);
-          if (stale && stale.status === 'running') {
-            stale.status = 'error';
-            stale.result = { error: 'Tool call timed out without a result from Deskline Host.' };
-            stale.completedAt = now;
-            stale.updatedAt = now;
-            stale.durationMs = Math.max(0, now - (stale.startedAt || stale.createdAt));
-            await this.writeCall(stale);
-            this.notifyCallDone(stale);
-            indexDirty = true;
-          }
-          continue;
-        }
-        if (meta.status === 'queued' && claimed.length < 5) {
-          const c = await this.readCall(id);
-          if (c && c.status === 'queued') {
-            c.status = 'running';
-            c.startedAt = now;
-            c.updatedAt = now;
-            await this.writeCall(c);
-            claimed.push({ ...c });
-            indexDirty = true;
-          }
-        }
+      const waitMs = Math.min(25_000, Math.max(0, Number(url.searchParams.get('wait') || 0) || 0));
+      let now = Date.now();
+      let { claimed, indexDirty } = await this.claimQueuedCalls(now);
+
+      if (claimed.length === 0 && waitMs > 0 && !this.session.revoked) {
+        await this.waitForWork(waitMs);
+        if (this.session.revoked) return jsonResp({ error: 'Session has been revoked.' }, 410);
+        now = Date.now();
+        const second = await this.claimQueuedCalls(now);
+        claimed = second.claimed;
+        indexDirty = indexDirty || second.indexDirty;
+      }
+
+      // Refresh host liveness on poll return so long-polling keeps the host online with fewer requests
+      if (this.session.host) {
+        this.session.host.lastHeartbeatAt = now;
+        await this.saveSessionMeta();
       }
       if (indexDirty) {
         this.session.updatedAt = now;
-        await this.saveSessionMeta();
+        if (!this.session.host) await this.saveSessionMeta();
         await this.saveCallIndex();
       }
       const pendingApprovals = await this.getPendingApprovals();
@@ -1024,6 +1069,7 @@ export class RelaySessionDO {
         this.session.updatedAt = now;
         await this.saveSessionMeta();
         await this.saveCallIndex();
+        if (body.approve) this.notifyPollWaiters();
       }
       return jsonResp({ call });
     }
@@ -1139,6 +1185,7 @@ export class RelaySessionDO {
       await this.pruneCalls();
       await this.saveSessionMeta();
       await this.saveCallIndex();
+      if (status === 'queued') this.notifyPollWaiters();
 
       const wait = url.searchParams.get('wait') === 'true';
       if (wait && status !== 'blocked') {
@@ -1223,6 +1270,7 @@ export class RelaySessionDO {
         await this.pruneCalls();
         await this.saveSessionMeta();
         await this.saveCallIndex();
+        if (record.status === 'queued') this.notifyPollWaiters();
 
         const resolved = await this.waitForCall(record.id, 40_000);
         if (!resolved) {
