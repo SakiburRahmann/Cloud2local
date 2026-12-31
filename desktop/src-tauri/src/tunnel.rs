@@ -417,30 +417,118 @@ impl TunnelManager {
             json!({ "level": "info", "message": format!("Opening Tailscale Funnel for https://{dns_name} -> 127.0.0.1:{local_port}...") }),
         );
 
-        let ts_for_funnel = ts_bin.clone();
-        let funnel_out = tokio::task::spawn_blocking(move || {
-            let mut cmd = Command::new(ts_for_funnel);
-            cmd.args(["funnel", "--bg", &local_port.to_string()]);
-            apply_no_window(&mut cmd);
-            cmd.output()
-        })
-        .await
-        .map_err(|e| format!("Task error: {e}"))?
-        .map_err(|e| format!("Failed running tailscale funnel: {e}"))?;
+        let mut cmd = Command::new(&ts_bin);
+        cmd.args(["funnel", "--bg", &local_port.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply_no_window(&mut cmd);
 
-        if !funnel_out.status.success() {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&funnel_out.stdout),
-                String::from_utf8_lossy(&funnel_out.stderr)
-            )
-            .trim()
-            .to_string();
-            return Err(if combined.is_empty() {
-                "Tailscale Funnel failed. Make sure Funnel is enabled in your Tailscale ACL policy.".into()
-            } else {
-                combined
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed running tailscale funnel: {e}"))?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let spawn_reader = |stream: Box<dyn std::io::Read + Send>, tx: tokio::sync::mpsc::UnboundedSender<String>| {
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines().flatten() {
+                    let _ = tx.send(line);
+                }
             });
+        };
+        if let Some(s) = stdout {
+            spawn_reader(Box::new(s), tx.clone());
+        }
+        if let Some(s) = stderr {
+            spawn_reader(Box::new(s), tx.clone());
+        }
+        drop(tx);
+
+        // Store child handle so clicking Stop cancels waiting immediately
+        if let Ok(mut guard) = self.child.lock() {
+            *guard = Some(child);
+        }
+
+        let mut opened_enable_url = false;
+        let mut output_lines: Vec<String> = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+
+        loop {
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                self.kill_child_only();
+                return Err("Cancelled".into());
+            }
+
+            let exited = {
+                let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(status)) => Some(status.success()),
+                        Ok(None) => None,
+                        Err(_) => Some(false),
+                    },
+                    None => return Err("Cancelled".into()),
+                }
+            };
+
+            while let Ok(line) = rx.try_recv() {
+                let trimmed = line.trim().to_string();
+                if !trimmed.is_empty() {
+                    output_lines.push(trimmed.clone());
+                }
+                if !opened_enable_url {
+                    if let Some(idx) = trimmed.find("https://login.tailscale.com/") {
+                        let url_part = trimmed[idx..]
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        if !url_part.is_empty() {
+                            opened_enable_url = true;
+                            let _ = app.emit(
+                                "deskline-log",
+                                json!({
+                                    "level": "warn",
+                                    "message": format!("Tailscale Funnel needs 1-time approval in your browser: {url_part}")
+                                }),
+                            );
+                            #[cfg(target_os = "windows")]
+                            let _ = Command::new("rundll32")
+                                .args(["url.dll,FileProtocolHandler", &url_part])
+                                .spawn();
+                            #[cfg(target_os = "macos")]
+                            let _ = Command::new("open").arg(&url_part).spawn();
+                            #[cfg(target_os = "linux")]
+                            let _ = Command::new("xdg-open").arg(&url_part).spawn();
+                        }
+                    }
+                }
+            }
+
+            if let Some(success) = exited {
+                if let Ok(mut guard) = self.child.lock() {
+                    *guard = None;
+                }
+                if !success {
+                    let msg = output_lines.join(" | ");
+                    return Err(if msg.is_empty() {
+                        "Tailscale Funnel failed. Make sure Funnel is enabled in your Tailscale account.".into()
+                    } else {
+                        msg
+                    });
+                }
+                break;
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                self.kill_child_only();
+                return Err("Timed out waiting for Tailscale Funnel approval. Approve it in your browser, then click Tailscale Funnel again.".into());
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
 
         let public_url = format!("https://{dns_name}");

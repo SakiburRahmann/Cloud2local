@@ -214,7 +214,7 @@ function render() {
   if (isConnecting) {
     statusLabel.textContent = 'Connecting...';
     statusLabel.className = 'status busy';
-    tunnelHint.textContent = 'Starting bridge and verifying public HTTPS connection...';
+    tunnelHint.textContent = 'Connecting... (if Tailscale opens a browser approval page, click Enable, or click Stop to cancel)';
   } else if (isOnline) {
     startOnlineBtn.textContent = 'Online ✓';
     statusLabel.textContent = 'Online (Cloudflare Relay)';
