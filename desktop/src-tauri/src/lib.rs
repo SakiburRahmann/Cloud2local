@@ -112,7 +112,10 @@ async fn start_tailscale_funnel(
     config: StandaloneConfig,
 ) -> Result<StandaloneStatus, String> {
     let status = server.start(app.clone(), config).await?;
-    tunnel.start_tailscale_funnel(app, status.port).await?;
+    if let Err(err) = tunnel.start_tailscale_funnel(app, status.port).await {
+        server.stop();
+        return Err(err);
+    }
     Ok(status)
 }
 

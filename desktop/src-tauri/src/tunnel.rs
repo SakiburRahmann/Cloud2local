@@ -23,6 +23,42 @@ pub struct TunnelManager {
     generation: Arc<AtomicU64>,
 }
 
+#[cfg(target_os = "windows")]
+fn ensure_tailscale_gui_running(ts_bin: &PathBuf) {
+    // On Windows, tailscaled stays in "NoState" until tailscale-ipn.exe (tray app) is running
+    let gui_running = {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", "IMAGENAME eq tailscale-ipn.exe", "/NH"]);
+        apply_no_window(&mut cmd);
+        cmd.output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("tailscale-ipn.exe"))
+            .unwrap_or(false)
+    };
+    if !gui_running {
+        if let Some(dir) = ts_bin.parent() {
+            let gui = dir.join("tailscale-ipn.exe");
+            if gui.exists() {
+                let _ = Command::new(gui).spawn();
+            }
+        }
+    }
+}
+
+async fn read_tailscale_status(ts_bin: &PathBuf) -> Result<serde_json::Value, String> {
+    let ts_for_status = ts_bin.clone();
+    let status_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(ts_for_status);
+        cmd.args(["status", "--json"]);
+        apply_no_window(&mut cmd);
+        cmd.output()
+    })
+    .await
+    .map_err(|e| format!("Task error: {e}"))?
+    .map_err(|e| format!("Failed running tailscale status: {e}"))?;
+
+    Ok(serde_json::from_slice(&status_out.stdout).unwrap_or_else(|_| json!({})))
+}
+
 fn find_tailscale_bin() -> Option<PathBuf> {
     if let Some(p) = find_system_bin("tailscale") {
         return Some(p);
@@ -344,23 +380,44 @@ impl TunnelManager {
             json!({ "level": "info", "message": "Checking Tailscale status..." }),
         );
 
-        let ts_for_status = ts_bin.clone();
-        let status_out = tokio::task::spawn_blocking(move || {
-            let mut cmd = Command::new(ts_for_status);
-            cmd.args(["status", "--json"]);
-            apply_no_window(&mut cmd);
-            cmd.output()
-        })
-        .await
-        .map_err(|e| format!("Task error: {e}"))?
-        .map_err(|e| format!("Failed running tailscale status: {e}"))?;
-
-        let mut status_json: serde_json::Value =
-            serde_json::from_slice(&status_out.stdout).unwrap_or_else(|_| json!({}));
-        let backend_state = status_json
+        let mut status_json = read_tailscale_status(&ts_bin).await?;
+        let mut backend_state = status_json
             .get("BackendState")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_string();
+
+        // On Windows after a reboot, tailscaled stays in NoState/Starting until tailscale-ipn.exe starts
+        if backend_state == "NoState" || backend_state == "Starting" || backend_state.is_empty() {
+            #[cfg(target_os = "windows")]
+            ensure_tailscale_gui_running(&ts_bin);
+
+            let _ = app.emit(
+                "deskline-log",
+                json!({ "level": "info", "message": "Starting Tailscale client and waiting for connection..." }),
+            );
+            for _ in 0..16 {
+                if self.generation.load(Ordering::SeqCst) != my_gen {
+                    return Err("Cancelled".into());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                status_json = read_tailscale_status(&ts_bin).await?;
+                backend_state = status_json
+                    .get("BackendState")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let has_dns = status_json
+                    .get("Self")
+                    .and_then(|s| s.get("DNSName"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if (backend_state == "Running" && has_dns) || backend_state == "NeedsLogin" || backend_state == "Stopped" {
+                    break;
+                }
+            }
+        }
 
         if backend_state != "Running" {
             let _ = app.emit(
@@ -387,17 +444,7 @@ impl TunnelManager {
                 });
             }
 
-            let ts_for_status2 = ts_bin.clone();
-            let status_out2 = tokio::task::spawn_blocking(move || {
-                let mut cmd = Command::new(ts_for_status2);
-                cmd.args(["status", "--json"]);
-                apply_no_window(&mut cmd);
-                cmd.output()
-            })
-            .await
-            .map_err(|e| format!("Task error: {e}"))?
-            .map_err(|e| format!("Failed reading tailscale status: {e}"))?;
-            status_json = serde_json::from_slice(&status_out2.stdout).unwrap_or_else(|_| json!({}));
+            status_json = read_tailscale_status(&ts_bin).await?;
         }
 
         if self.generation.load(Ordering::SeqCst) != my_gen {
